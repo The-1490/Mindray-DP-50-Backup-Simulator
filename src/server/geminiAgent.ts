@@ -59,6 +59,16 @@ function summarizeArchiveContext(archive: Dp50BackupArchive, selectedAssetId?: s
       : null,
     frameCount: a.frameCount,
     hasRawBeamData: a.hasRawBeamData,
+    machineMeasurements: a.machineMeasurements.map((m) => `${m.label}: ${m.displayValue}`),
+    dicom: a.dicom
+      ? {
+          transferSyntax: a.dicom.transferSyntaxLabel,
+          dimensions: `${a.dicom.columns}x${a.dicom.rows}`,
+          photometric: a.dicom.photometricInterpretation,
+          fps: a.dicom.fps,
+          usRegion: a.dicom.usRegion,
+        }
+      : null,
   }));
 
   return JSON.stringify(

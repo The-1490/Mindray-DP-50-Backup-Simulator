@@ -81,7 +81,7 @@ export const Dp50DspTelemetryView: React.FC<Dp50DspTelemetryViewProps> = ({
           >
             {archive.assets.map((a) => (
               <option key={a.assetId} value={a.assetId}>
-                {a.assetId} — {a.vm?.probeName ?? 'DP-50'} ({a.backend?.examModeCaption ?? 'Exam'})
+                {a.assetId} — {a.dicom ? `DICOM ${a.dicom.columns}×${a.dicom.rows} (${a.frameCount}F)` : `${a.vm?.probeName ?? 'DP-50'} (${a.backend?.examModeCaption ?? 'Exam'})`}
               </option>
             ))}
           </select>
@@ -214,6 +214,74 @@ export const Dp50DspTelemetryView: React.FC<Dp50DspTelemetryViewProps> = ({
             </svg>
           </div>
         </div>
+
+        {/* DICOM Part 10 Tag & Ultrasound Region Calibration Inspector */}
+        {asset.dicom && (
+          <div className="rounded border border-cyan-500/30 bg-[#0D121B] p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold tracking-wider text-cyan-300 uppercase">
+                DICOM Part 10 Header &amp; Ultrasound Region Calibration (0018,6011)
+              </h3>
+              <span className="font-mono text-[11px] text-slate-400">
+                {asset.dicom.transferSyntaxLabel} ({asset.dicom.transferSyntaxUid})
+              </span>
+            </div>
+            <dl className="grid grid-cols-1 gap-x-6 gap-y-2 font-mono text-xs tabular-nums sm:grid-cols-2 lg:grid-cols-3">
+              <div className="flex justify-between border-b border-slate-800/70 pb-1">
+                <dt className="text-slate-500">Patient</dt>
+                <dd className="text-cyan-300">{asset.dicom.patientName}</dd>
+              </div>
+              <div className="flex justify-between border-b border-slate-800/70 pb-1">
+                <dt className="text-slate-500">Patient ID</dt>
+                <dd className="text-slate-200">{asset.dicom.patientId}</dd>
+              </div>
+              <div className="flex justify-between border-b border-slate-800/70 pb-1">
+                <dt className="text-slate-500">Manufacturer / Model</dt>
+                <dd className="text-slate-200">{asset.dicom.modelName}</dd>
+              </div>
+              <div className="flex justify-between border-b border-slate-800/70 pb-1">
+                <dt className="text-slate-500">Matrix / Photometric</dt>
+                <dd className="text-slate-200">
+                  {asset.dicom.columns}×{asset.dicom.rows} · {asset.dicom.photometricInterpretation}
+                </dd>
+              </div>
+              <div className="flex justify-between border-b border-slate-800/70 pb-1">
+                <dt className="text-slate-500">Frames / Frame Rate</dt>
+                <dd className="text-emerald-300">
+                  {asset.frameCount}F · {asset.dicom.frameTimeMs ? `${asset.dicom.fps} FPS (${asset.dicom.frameTimeMs.toFixed(2)} ms)` : 'Still'}
+                </dd>
+              </div>
+              <div className="flex justify-between border-b border-slate-800/70 pb-1">
+                <dt className="text-slate-500">Bits / Samples</dt>
+                <dd className="text-slate-200">
+                  {asset.dicom.bitsAllocated}-bit · {asset.dicom.samplesPerPixel}ch
+                </dd>
+              </div>
+              <div className="flex justify-between border-b border-slate-800/70 pb-1">
+                <dt className="text-slate-500">PhysicalDeltaX/Y</dt>
+                <dd className="text-amber-300">
+                  {asset.dicom.usRegion
+                    ? `${(asset.dicom.usRegion.phyDeltaXCmPerPx * 10).toFixed(4)} mm/px`
+                    : 'Uncalibrated'}
+                </dd>
+              </div>
+              <div className="flex justify-between border-b border-slate-800/70 pb-1">
+                <dt className="text-slate-500">US Region Bounds</dt>
+                <dd className="text-slate-200">
+                  {asset.dicom.usRegion
+                    ? `(${asset.dicom.usRegion.x0},${asset.dicom.usRegion.y0})→(${asset.dicom.usRegion.x1},${asset.dicom.usRegion.y1})`
+                    : 'Full Frame'}
+                </dd>
+              </div>
+              <div className="flex justify-between border-b border-slate-800/70 pb-1">
+                <dt className="text-slate-500">SOP Instance UID</dt>
+                <dd className="truncate pl-2 text-slate-400" title={asset.dicom.sopInstanceUid}>
+                  {asset.dicom.sopInstanceUid || 'N/A'}
+                </dd>
+              </div>
+            </dl>
+          </div>
+        )}
 
         {/* Structured DP-50 Telemetry Tables */}
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">

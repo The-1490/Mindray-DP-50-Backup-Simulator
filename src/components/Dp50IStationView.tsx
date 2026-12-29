@@ -222,20 +222,28 @@ export const Dp50IStationView: React.FC<Dp50IStationViewProps> = ({
                         <div>
                           <div className="flex items-center justify-between gap-2">
                             <span className="truncate font-mono text-xs font-semibold text-cyan-300">
-                              {asset.vm?.probeName ?? (asset.assetType === 'BMP' ? 'DP-50 OS' : 'DP-50')}
+                              {asset.dicom
+                                ? `${asset.dicom.modelName} DICOM`
+                                : asset.vm?.probeName ?? (asset.assetType === 'BMP' ? 'DP-50 OS' : 'DP-50')}
                             </span>
                             <span className="font-mono text-[10px] text-slate-400">
-                              {asset.assetType === 'CIN' && asset.hasRawBeamData && asset.frameCount > 1
-                                ? `CIN ${asset.frameCount}F LIVE`
-                                : asset.assetType === 'CIN'
-                                  ? `CIN (${asset.declaredFrameCount}F)`
-                                  : asset.hasRawBeamData
-                                    ? 'FRM DSP'
-                                    : 'BMP Screen'}
+                              {asset.assetType === 'DCM'
+                                ? asset.frameCount > 1
+                                  ? `DCM ${asset.frameCount}F CINE`
+                                  : 'DCM STILL'
+                                : asset.assetType === 'CIN' && asset.hasRawBeamData && asset.frameCount > 1
+                                  ? `CIN ${asset.frameCount}F LIVE`
+                                  : asset.assetType === 'CIN'
+                                    ? `CIN (${asset.declaredFrameCount}F)`
+                                    : asset.hasRawBeamData
+                                      ? 'FRM DSP'
+                                      : 'BMP Screen'}
                             </span>
                           </div>
                           <div className="mt-0.5 text-xs text-slate-200">
-                            {asset.backend?.examModeCaption ?? (asset.assetType === 'BMP' ? 'Screen Capture' : 'Ultrasound')}
+                            {asset.dicom
+                              ? `${asset.dicom.columns}×${asset.dicom.rows} · ${asset.dicom.isJpeg ? 'JPEG Cine' : asset.dicom.photometricInterpretation}`
+                              : asset.backend?.examModeCaption ?? (asset.assetType === 'BMP' ? 'Screen Capture' : 'Ultrasound')}
                             {asset.machineMeasurements.length > 0 && (
                               <span className="ml-2 font-mono text-[10px] text-amber-300">
                                 · {asset.machineMeasurements.length} Saved Meas

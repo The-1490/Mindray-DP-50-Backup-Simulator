@@ -18,6 +18,10 @@ import {
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
+import {
+  applyDspControlsToRgba,
+  type Dp50DicomDecodedFrame,
+} from '../lib/dicomParser';
 import type { Dp50BackupArchive } from '../lib/dp50BackupLoader';
 import {
   buildDp50ColorLut,
@@ -47,7 +51,65 @@ interface CaliperMeasurement {
 }
 
 type ToolMode = 'pointer' | 'distance' | 'ellipse';
-type AssetKindFilter = 'all' | 'cin' | 'frm' | 'measured';
+type AssetKindFilter = 'all' | 'cin' | 'frm' | 'dcm' | 'measured';
+
+const dicomThumbCache = new Map<string, string>();
+
+const DicomFilmstripThumb: React.FC<{ asset: Dp50AssetBundle }> = ({ asset }) => {
+  const [url, setUrl] = useState<string | null>(() => dicomThumbCache.get(asset.assetId) ?? null);
+
+  useEffect(() => {
+    if (url || !asset.loadDicomFrame) return;
+    let cancelled = false;
+    asset
+      .loadDicomFrame(0)
+      .then((frame) => {
+        if (cancelled || !frame) return;
+        if (frame.kind === 'jpeg') {
+          const blob = new Blob([new Uint8Array(frame.bytes)], { type: 'image/jpeg' });
+          const nextUrl = URL.createObjectURL(blob);
+          dicomThumbCache.set(asset.assetId, nextUrl);
+          setUrl(nextUrl);
+        } else {
+          const c = document.createElement('canvas');
+          c.width = frame.width;
+          c.height = frame.height;
+          const ctx = c.getContext('2d');
+          if (!ctx) return;
+          ctx.putImageData(
+            new ImageData(new Uint8ClampedArray(frame.rgba), frame.width, frame.height),
+            0,
+            0,
+          );
+          const nextUrl = c.toDataURL('image/jpeg', 0.78);
+          dicomThumbCache.set(asset.assetId, nextUrl);
+          setUrl(nextUrl);
+        }
+      })
+      .catch(() => {
+        // Keep placeholder if unreadable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [asset, url]);
+
+  if (url) {
+    return (
+      <img
+        src={url}
+        alt={`${asset.assetId} DICOM preview`}
+        loading="lazy"
+        className="h-full w-full object-cover opacity-90 transition-opacity group-hover:opacity-100"
+      />
+    );
+  }
+  return (
+    <div className="flex h-full w-full items-center justify-center font-mono text-[11px] text-cyan-400/80">
+      DICOM {asset.dicom ? `${asset.dicom.columns}×${asset.dicom.rows}` : ''}
+    </div>
+  );
+};
 
 interface Dp50WorkstationViewProps {
   archive: Dp50BackupArchive;
@@ -139,6 +201,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
   const [mLineNorm, setMLineNorm] = useState<number>(0.5);
 
   const [rawFrameBytes, setRawFrameBytes] = useState<Uint8Array | null>(null);
+  const [dicomFrame, setDicomFrame] = useState<Dp50DicomDecodedFrame | null>(null);
   const [mModeFrames, setMModeFrames] = useState<Uint8Array[]>([]);
   const [loadingFrame, setLoadingFrame] = useState(false);
   const [projectionMeta, setProjectionMeta] = useState<DscProjectionMeta | null>(null);
@@ -182,6 +245,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
       all: patientScopedAssets.length,
       cin: patientScopedAssets.filter((a) => a.assetType === 'CIN').length,
       frm: patientScopedAssets.filter((a) => a.assetType === 'FRM' || a.assetType === 'BMP').length,
+      dcm: patientScopedAssets.filter((a) => a.assetType === 'DCM').length,
       measured: patientScopedAssets.filter((a) => a.machineMeasurements.length > 0).length,
     }),
     [patientScopedAssets],
@@ -191,10 +255,13 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
     if (kindFilter === 'cin') return patientScopedAssets.filter((a) => a.assetType === 'CIN');
     if (kindFilter === 'frm')
       return patientScopedAssets.filter((a) => a.assetType === 'FRM' || a.assetType === 'BMP');
+    if (kindFilter === 'dcm') return patientScopedAssets.filter((a) => a.assetType === 'DCM');
     if (kindFilter === 'measured')
       return patientScopedAssets.filter((a) => a.machineMeasurements.length > 0);
     return patientScopedAssets;
   }, [patientScopedAssets, kindFilter]);
+
+  const isDicomAsset = activeAsset?.assetType === 'DCM' && Boolean(activeAsset.loadDicomFrame);
 
   // Reset frame, calipers, view mode, and auto-play playable multi-frame cineloops on asset switch
   useEffect(() => {
@@ -202,18 +269,60 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
     setCalipers([]);
     setDraftCaliper(null);
     setMModeFrames([]);
+    setDicomFrame(null);
     if (activeAsset) {
-      setViewMode(activeAsset.hasRawBeamData ? 'dsc' : 'screen');
-      setIsPlaying(activeAsset.assetType === 'CIN' && activeAsset.hasRawBeamData && activeAsset.frameCount > 1);
+      if (activeAsset.assetType === 'DCM' && activeAsset.loadDicomFrame) {
+        setViewMode('dsc');
+        setScanMode('B');
+        setIsPlaying(activeAsset.frameCount > 1);
+        if (activeAsset.dicom?.fps) {
+          const snapped = activeAsset.dicom.fps >= 25 ? 24 : activeAsset.dicom.fps >= 18 ? 15 : 10;
+          setFps(snapped);
+        }
+      } else {
+        setViewMode(activeAsset.hasRawBeamData ? 'dsc' : 'screen');
+        setIsPlaying(
+          activeAsset.assetType === 'CIN' && activeAsset.hasRawBeamData && activeAsset.frameCount > 1,
+        );
+      }
     } else {
       setIsPlaying(false);
     }
   }, [activeAsset?.assetId]);
 
-  // Load current raw frame lazily from File.slice() or cached sample buffer
+  // Load current raw beam OR DICOM frame lazily from File.slice() or cached sample buffer
   useEffect(() => {
     let cancelled = false;
-    if (!activeAsset || !activeAsset.hasRawBeamData || !activeAsset.loadRawFrameBytes) {
+    if (!activeAsset) {
+      setRawFrameBytes(null);
+      setDicomFrame(null);
+      return;
+    }
+
+    if (activeAsset.assetType === 'DCM' && activeAsset.loadDicomFrame) {
+      setRawFrameBytes(null);
+      setLoadingFrame(true);
+      activeAsset
+        .loadDicomFrame(frameIndex)
+        .then((decoded) => {
+          if (!cancelled) {
+            setDicomFrame(decoded);
+            setLoadingFrame(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setDicomFrame(null);
+            setLoadingFrame(false);
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setDicomFrame(null);
+    if (!activeAsset.hasRawBeamData || !activeAsset.loadRawFrameBytes) {
       setRawFrameBytes(null);
       return;
     }
@@ -264,9 +373,14 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
     };
   }, [scanMode, activeAsset]);
 
-  // Cine loop playback timer (only when actual multi-frame raw beam data is available)
+  // Cine loop playback timer (supports BOTH raw beam CIN loops and multi-frame DICOM cine loops)
   useEffect(() => {
-    if (!isPlaying || !activeAsset || !activeAsset.hasRawBeamData || activeAsset.frameCount <= 1) {
+    const hasPlayableFrames = Boolean(
+      activeAsset &&
+        activeAsset.frameCount > 1 &&
+        (activeAsset.hasRawBeamData || activeAsset.assetType === 'DCM'),
+    );
+    if (!isPlaying || !hasPlayableFrames || !activeAsset) {
       return;
     }
     const delayMs = Math.max(25, Math.round(1000 / Math.max(1, fps)));
@@ -294,6 +408,72 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
     ctx.putImageData(imgData, 0, 0);
     setProjectionMeta(meta);
   }, [viewMode, rawFrameBytes, activeAsset?.vm, dspControls]);
+
+  // Render native Mindray DICOM (.DCM) frame (uncompressed RGB/Mono or encapsulated JPEG) to B-mode canvas
+  useEffect(() => {
+    if (!isDicomAsset || !dicomFrame || !bCanvasRef.current) return;
+    let cancelled = false;
+    const canvas = bCanvasRef.current;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const drawRgbaFrame = (rgba: Uint8ClampedArray, srcW: number, srcH: number) => {
+      const processed = applyDspControlsToRgba(rgba, srcW, srcH, dspControls, false);
+      const off = document.createElement('canvas');
+      off.width = srcW;
+      off.height = srcH;
+      const offCtx = off.getContext('2d');
+      if (!offCtx) return;
+      offCtx.putImageData(new ImageData(new Uint8ClampedArray(processed), srcW, srcH), 0, 0);
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+      ctx.drawImage(off, 0, 0, CANVAS_W, CANVAS_H);
+      setProjectionMeta(null);
+    };
+
+    if (dicomFrame.kind === 'rgba') {
+      drawRgbaFrame(dicomFrame.rgba, dicomFrame.width, dicomFrame.height);
+      return;
+    }
+
+    // Encapsulated JPEG Baseline frame: hardware-accelerated browser decode via createImageBitmap
+    const blob = new Blob([new Uint8Array(dicomFrame.bytes)], { type: 'image/jpeg' });
+    createImageBitmap(blob)
+      .then((bmp) => {
+        if (cancelled) {
+          bmp.close();
+          return;
+        }
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+        ctx.drawImage(bmp, 0, 0, CANVAS_W, CANVAS_H);
+        bmp.close();
+
+        const isAdjusted =
+          dspControls.gain !== 75 ||
+          dspControls.dynamicRange !== 90 ||
+          dspControls.rejection !== 0 ||
+          dspControls.grayMap !== 6 ||
+          dspControls.invert ||
+          dspControls.tint !== 'off' ||
+          dspControls.hFlip ||
+          dspControls.vFlip ||
+          Math.abs(dspControls.depthZoom - 1) > 0.01;
+        if (isAdjusted) {
+          const img = ctx.getImageData(0, 0, CANVAS_W, CANVAS_H);
+          const processed = applyDspControlsToRgba(img.data, CANVAS_W, CANVAS_H, dspControls, false);
+          ctx.putImageData(new ImageData(new Uint8ClampedArray(processed), CANVAS_W, CANVAS_H), 0, 0);
+        }
+        setProjectionMeta(null);
+      })
+      .catch(() => {
+        // Ignore transient aborted frame decodes while scrubbing rapidly
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isDicomAsset, dicomFrame, dspControls]);
 
   // Render B+M Mode sweep canvas
   useEffect(() => {
@@ -341,10 +521,18 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
     }));
   }, [activeAsset, viewMode, showMachineCalipers, projectionMeta, dspControls]);
 
-  // Compute physical millimeter scaling factor for user-drawn calipers
+  // Compute physical millimeter scaling factor for user-drawn calipers (DSC + DICOM 0018,6011)
   const physicalScale = useMemo(() => {
     if (viewMode === 'dsc' && projectionMeta) {
       return { mmPerPxX: projectionMeta.mmPerPixelX, mmPerPxY: projectionMeta.mmPerPixelY };
+    }
+    if (activeAsset?.dicom?.usRegion) {
+      const scaleX = activeAsset.dicom.columns / CANVAS_W;
+      const scaleY = activeAsset.dicom.rows / CANVAS_H;
+      return {
+        mmPerPxX: activeAsset.dicom.usRegion.phyDeltaXCmPerPx * 10 * scaleX,
+        mmPerPxY: activeAsset.dicom.usRegion.phyDeltaYCmPerPx * 10 * scaleY,
+      };
     }
     if (activeAsset?.dcmRegion) {
       const scaleFactor = 800 / CANVAS_W;
@@ -472,7 +660,9 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
   );
 
   const canPlayCine = Boolean(
-    activeAsset && activeAsset.hasRawBeamData && activeAsset.frameCount > 1 && viewMode === 'dsc',
+    activeAsset &&
+      activeAsset.frameCount > 1 &&
+      ((activeAsset.hasRawBeamData && viewMode === 'dsc') || isDicomAsset),
   );
 
   return (
@@ -509,13 +699,14 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
             })}
           </select>
 
-          {/* Asset Kind Segmented Filter: All | CIN | FRM | Meas */}
-          <div className="grid grid-cols-4 gap-1 text-[10px] font-mono">
+          {/* Asset Kind Segmented Filter: All | CIN | FRM | DCM | Meas */}
+          <div className="grid grid-cols-5 gap-1 text-[10px] font-mono">
             {(
               [
                 ['all', `All ${filterCounts.all}`],
                 ['cin', `CIN ${filterCounts.cin}`],
                 ['frm', `FRM ${filterCounts.frm}`],
+                ['dcm', `DCM ${filterCounts.dcm}`],
                 ['measured', `Meas ${filterCounts.measured}`],
               ] as const
             ).map(([key, label]) => (
@@ -539,16 +730,33 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
           {filteredAssets.map((asset) => {
             const selected = asset.assetId === activeAsset?.assetId;
             const p = asset.patientIndex !== null ? patientMap.get(asset.patientIndex) : null;
-            const probe = asset.vm?.probeName ?? asset.dcmRegion?.probeName ?? (asset.assetType === 'BMP' ? 'DP-50 OS' : 'DP-50');
-            const exam = asset.backend?.examModeCaption ?? asset.dcmRegion?.examName ?? (asset.assetType === 'BMP' ? 'Screen BMP' : 'Ultrasound');
-            const hasPlayableCine = asset.assetType === 'CIN' && asset.hasRawBeamData && asset.frameCount > 1;
-            const statusText = hasPlayableCine
-              ? `CIN ${asset.frameCount}F LIVE`
-              : asset.assetType === 'CIN'
-                ? `CIN Preview (${asset.declaredFrameCount}F)`
-                : asset.hasRawBeamData
-                  ? 'FRM DSP'
-                  : 'BMP Screen';
+            const probe = asset.dicom
+              ? 'DICOM US'
+              : asset.vm?.probeName ??
+                asset.dcmRegion?.probeName ??
+                (asset.assetType === 'BMP' ? 'DP-50 OS' : 'DP-50');
+            const exam = asset.dicom
+              ? asset.frameCount > 1
+                ? `Cine ${asset.dicom.columns}×${asset.dicom.rows}`
+                : `Still ${asset.dicom.columns}×${asset.dicom.rows}`
+              : asset.backend?.examModeCaption ??
+                asset.dcmRegion?.examName ??
+                (asset.assetType === 'BMP' ? 'Screen BMP' : 'Ultrasound');
+            const hasPlayableCine =
+              (asset.assetType === 'CIN' && asset.hasRawBeamData && asset.frameCount > 1) ||
+              (asset.assetType === 'DCM' && asset.frameCount > 1);
+            const statusText =
+              asset.assetType === 'DCM'
+                ? asset.frameCount > 1
+                  ? `DCM ${asset.frameCount}F CINE`
+                  : 'DCM RGB'
+                : hasPlayableCine
+                  ? `CIN ${asset.frameCount}F LIVE`
+                  : asset.assetType === 'CIN'
+                    ? `CIN Preview (${asset.declaredFrameCount}F)`
+                    : asset.hasRawBeamData
+                      ? 'FRM DSP'
+                      : 'BMP Screen';
 
             return (
               <button
@@ -562,7 +770,9 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                 }`}
               >
                 <div className="relative aspect-[4/3] w-full overflow-hidden rounded-t bg-black">
-                  {asset.thumbnailUrl ? (
+                  {asset.assetType === 'DCM' ? (
+                    <DicomFilmstripThumb asset={asset} />
+                  ) : asset.thumbnailUrl ? (
                     <img
                       src={asset.thumbnailUrl}
                       alt={`${probe} ${exam} capture`}
@@ -580,9 +790,11 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                       className={
                         hasPlayableCine
                           ? 'font-semibold text-emerald-400'
-                          : asset.hasRawBeamData
-                            ? 'text-slate-200'
-                            : 'text-slate-400'
+                          : asset.assetType === 'DCM'
+                            ? 'font-semibold text-sky-300'
+                            : asset.hasRawBeamData
+                              ? 'text-slate-200'
+                              : 'text-slate-400'
                       }
                     >
                       {statusText}
@@ -602,7 +814,15 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                   </div>
                   <div className="mt-1 flex items-center justify-between font-mono text-[10px] tabular-nums text-slate-500">
                     <span className="truncate">{asset.assetId}</span>
-                    <span>{asset.vm ? `${(asset.vm.depthMm / 10).toFixed(1)}cm` : asset.assetType}</span>
+                    <span>
+                      {asset.dicom
+                        ? asset.dicom.isJpeg
+                          ? `${asset.dicom.fps}fps`
+                          : 'RGB'
+                        : asset.vm
+                          ? `${(asset.vm.depthMm / 10).toFixed(1)}cm`
+                          : asset.assetType}
+                    </span>
                   </div>
                 </div>
               </button>
@@ -621,32 +841,41 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
         {/* Single-row clinical instrument bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#0D121B] px-3.5 py-2">
           <div className="flex items-center gap-1.5">
-            <div className="flex rounded border border-slate-700 bg-[#07090E] p-0.5 text-xs">
-              <button
-                type="button"
-                disabled={!activeAsset?.hasRawBeamData}
-                onClick={() => setViewMode('dsc')}
-                className={`rounded-sm px-2.5 py-1 font-medium transition-colors ${
-                  viewMode === 'dsc'
-                    ? 'bg-cyan-500/20 text-cyan-300'
-                    : 'text-slate-400 hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-40'
-                }`}
-              >
-                Live DSP
-              </button>
-              <button
-                type="button"
-                disabled={!activeAsset?.thumbnailUrl}
-                onClick={() => setViewMode('screen')}
-                className={`rounded-sm px-2.5 py-1 font-medium transition-colors ${
-                  viewMode === 'screen'
-                    ? 'bg-cyan-500/20 text-cyan-300'
-                    : 'text-slate-400 hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-40'
-                }`}
-              >
-                Original DP-50 Screen
-              </button>
-            </div>
+            {isDicomAsset && activeAsset?.dicom ? (
+              <div className="flex items-center gap-2 rounded border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 font-mono text-[11px] text-cyan-300">
+                <span>DICOM {activeAsset.dicom.isJpeg ? 'JPEG CINE' : activeAsset.dicom.photometricInterpretation}</span>
+                <span className="text-slate-400">
+                  {activeAsset.dicom.columns}×{activeAsset.dicom.rows}
+                </span>
+              </div>
+            ) : (
+              <div className="flex rounded border border-slate-700 bg-[#07090E] p-0.5 text-xs">
+                <button
+                  type="button"
+                  disabled={!activeAsset?.hasRawBeamData}
+                  onClick={() => setViewMode('dsc')}
+                  className={`rounded-sm px-2.5 py-1 font-medium transition-colors ${
+                    viewMode === 'dsc'
+                      ? 'bg-cyan-500/20 text-cyan-300'
+                      : 'text-slate-400 hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-40'
+                  }`}
+                >
+                  Live DSP
+                </button>
+                <button
+                  type="button"
+                  disabled={!activeAsset?.thumbnailUrl}
+                  onClick={() => setViewMode('screen')}
+                  className={`rounded-sm px-2.5 py-1 font-medium transition-colors ${
+                    viewMode === 'screen'
+                      ? 'bg-cyan-500/20 text-cyan-300'
+                      : 'text-slate-400 hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-40'
+                  }`}
+                >
+                  Original DP-50 Screen
+                </button>
+              </div>
+            )}
 
             {viewMode === 'dsc' && activeAsset?.hasRawBeamData && (
               <div className="flex rounded border border-slate-700 bg-[#07090E] p-0.5 text-xs">
@@ -738,11 +967,11 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
               {showHud ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
               HUD
             </button>
-            {viewMode === 'dsc' && activeAsset?.hasRawBeamData && (
+            {((viewMode === 'dsc' && activeAsset?.hasRawBeamData) || isDicomAsset) && (
               <button
                 type="button"
                 onClick={handleExportPng}
-                title="Export scan-converted frame as PNG"
+                title="Export current ultrasound frame as PNG"
                 className="flex items-center gap-1 rounded border border-slate-700 bg-[#07090E] px-2 py-1 text-xs text-slate-300 hover:border-cyan-500/60 hover:text-cyan-300"
               >
                 <Download className="h-3.5 w-3.5" />
@@ -765,7 +994,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
             }`}
           >
             <div className="relative aspect-[4/3] w-full bg-black select-none">
-              {viewMode === 'dsc' && activeAsset?.hasRawBeamData ? (
+              {(viewMode === 'dsc' && activeAsset?.hasRawBeamData) || isDicomAsset ? (
                 <canvas
                   ref={bCanvasRef}
                   width={CANVAS_W}
@@ -784,8 +1013,19 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                 </div>
               )}
 
-              {/* Authentic Mindray DP-50 Clinical HUD Overlay (shown on Live DSP view) */}
-              {showHud && viewMode === 'dsc' && activeAsset && (
+              {/* Compact DICOM Overlay Chip (Mindray DICOM pixels already include the native top banner) */}
+              {showHud && isDicomAsset && activeAsset?.dicom && (
+                <div className="pointer-events-none absolute right-2.5 bottom-2.5 rounded border border-slate-700/80 bg-black/80 px-2.5 py-1 font-mono text-[10px] tabular-nums text-cyan-300">
+                  {activeAsset.dicom.transferSyntaxLabel} · {activeAsset.dicom.columns}×
+                  {activeAsset.dicom.rows}
+                  {activeAsset.dicom.usRegion
+                    ? ` · ${(activeAsset.dicom.usRegion.phyDeltaXCmPerPx * 10).toFixed(4)} mm/px`
+                    : ''}
+                </div>
+              )}
+
+              {/* Authentic Mindray DP-50 Clinical HUD Overlay (shown on Live DSP beamformer view) */}
+              {showHud && viewMode === 'dsc' && activeAsset && !isDicomAsset && (
                 <>
                   <div className="pointer-events-none absolute inset-x-0 top-0 flex items-start justify-between bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3.5 py-2 font-mono text-[11px] leading-tight">
                     <div>
@@ -1142,8 +1382,8 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
               <ChevronRight className="h-4 w-4" />
             </button>
             <span className="ml-1.5 font-mono text-xs tabular-nums text-slate-200">
-              {activeAsset?.hasRawBeamData
-                ? `Frame ${Math.min(frameIndex + 1, activeAsset.frameCount)} / ${activeAsset.frameCount}`
+              {activeAsset?.hasRawBeamData || isDicomAsset
+                ? `Frame ${Math.min(frameIndex + 1, Math.max(1, activeAsset?.frameCount ?? 1))} / ${Math.max(1, activeAsset?.frameCount ?? 1)}`
                 : activeAsset?.assetType === 'CIN'
                   ? `Preview (${activeAsset.declaredFrameCount}F)`
                   : 'Still Screen'}
@@ -1176,7 +1416,18 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
           </div>
 
           <div className="hidden items-center gap-3 font-mono text-[11px] tabular-nums text-slate-400 lg:flex">
-            {projectionMeta && viewMode === 'dsc' ? (
+            {isDicomAsset && activeAsset?.dicom ? (
+              <>
+                <span>
+                  {activeAsset.dicom.columns}×{activeAsset.dicom.rows}
+                </span>
+                <span>
+                  {activeAsset.dicom.usRegion
+                    ? `${(activeAsset.dicom.usRegion.phyDeltaXCmPerPx * 10).toFixed(3)} mm/px`
+                    : activeAsset.dicom.photometricInterpretation}
+                </span>
+              </>
+            ) : projectionMeta && viewMode === 'dsc' ? (
               <>
                 <span>
                   {projectionMeta.numLines}L × {projectionMeta.numSamples}S

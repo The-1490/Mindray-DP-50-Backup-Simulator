@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Activity, FolderOpen, RotateCcw, Upload } from 'lucide-react';
+import { Activity, FileImage, FolderOpen, RotateCcw, Upload } from 'lucide-react';
 import { Dp50AiAssistantView } from './components/Dp50AiAssistantView';
 import { Dp50DspTelemetryView } from './components/Dp50DspTelemetryView';
 import { Dp50IStationView } from './components/Dp50IStationView';
@@ -34,6 +34,7 @@ export default function App() {
   const [isDragging, setIsDragging] = useState(false);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const dcmInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
 
   const applyArchive = useCallback((next: Dp50BackupArchive) => {
@@ -92,7 +93,7 @@ export default function App() {
       const loaded = await loadDp50BackupFromFileList(files);
       if (loaded.patients.length === 0 && loaded.assets.length === 0) {
         setErrorMsg(
-          'No Mindray DP-50 backup files (BASICINFO.PID, VirtualMachine.txt, BC_CinePartition0.bin, or thumbnail.bmp) were detected in the selected folder.',
+          'No Mindray DP-50 backup files (BASICINFO.PID, VirtualMachine.txt, BC_CinePartition0.bin) or DICOM (.DCM) files were detected.',
         );
       } else {
         applyArchive(loaded);
@@ -100,11 +101,12 @@ export default function App() {
       }
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Failed to parse the Mindray DP-50 backup folder.',
+        err instanceof Error ? err.message : 'Failed to parse the Mindray DP-50 backup or DICOM files.',
       );
     } finally {
       setLoading(false);
       if (folderInputRef.current) folderInputRef.current.value = '';
+      if (dcmInputRef.current) dcmInputRef.current.value = '';
     }
   };
 
@@ -151,6 +153,15 @@ export default function App() {
         onChange={(e) => void handleFolderPicked(e.target.files)}
         className="hidden"
       />
+      {/* Hidden file input for opening one or more standalone .DCM / .DICOM files */}
+      <input
+        ref={dcmInputRef}
+        type="file"
+        multiple
+        accept=".dcm,.dicom,application/dicom"
+        onChange={(e) => void handleFolderPicked(e.target.files)}
+        className="hidden"
+      />
 
       {/* Strict 3-Zone Clinical Workstation Top Bar (h-14) */}
       <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-800 bg-[#0D121B] px-4">
@@ -187,19 +198,28 @@ export default function App() {
           ))}
         </nav>
 
-        {/* Zone 3: Single Primary Action (+ Sample restore only when viewing local folder) */}
+        {/* Zone 3: Open .DCM + Open DP-50 Backup (+ Sample restore when viewing local files) */}
         <div className="flex items-center gap-2">
           {archive?.sourceKind === 'local-folder' && (
             <button
               type="button"
               onClick={() => void loadSampleArchive()}
-              title="Reload bundled Mindray DP-50 Vet sample backup"
+              title="Reload bundled Mindray DP-50 Vet + DICOM sample backup"
               className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-[#07090E] px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-500 hover:text-white"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Sample
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => dcmInputRef.current?.click()}
+            title="Open one or more Mindray DICOM (.DCM) images or multi-frame cine loops"
+            className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-[#07090E] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-cyan-500/60 hover:text-cyan-300"
+          >
+            <FileImage className="h-3.5 w-3.5" />
+            Open .DCM
+          </button>
           <button
             type="button"
             onClick={() => folderInputRef.current?.click()}
@@ -272,10 +292,10 @@ export default function App() {
           <div className="flex flex-col items-center rounded border-2 border-dashed border-cyan-400 bg-[#0D121B] px-10 py-8 text-center">
             <Upload className="h-8 w-8 text-cyan-400" />
             <div className="mt-3 text-base font-semibold text-white">
-              Drop Mindray DP-50 Backup Folder
+              Drop Mindray DP-50 Backup Folder or .DCM Files
             </div>
             <div className="mt-1 font-mono text-xs text-slate-400">
-              Reads BASICINFO.PID, PRIVATE.PID, VirtualMachine.txt/bin & BC_CinePartition0.bin locally
+              Reads BASICINFO.PID, PRIVATE.PID, BC_CinePartition0.bin &amp; Mindray .DCM still/cine locally
             </div>
           </div>
         </div>

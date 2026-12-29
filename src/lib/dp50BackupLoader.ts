@@ -1,4 +1,9 @@
 import {
+  decodeUncompressedDicomFrameToRgba,
+  parseDicomMetadataLazy,
+  type Dp50DicomDecodedFrame,
+} from './dicomParser';
+import {
   parseAppMeasurements,
   parseAppXml,
   parseBackEndSystemTxt,
@@ -210,14 +215,17 @@ export async function buildDp50ArchiveFromEntries(
     }
   }
 
-  // 3. Group asset directories containing DP-50 marker files AND collect standalone series BMP/PNG/JPG captures
+  // 3. Group asset directories containing DP-50 marker files, standalone BMP/PNGs, AND native DICOM (.DCM) files
   const assetDirs = new Map<string, Map<string, Dp50VirtualFileEntry>>();
   const standaloneImages: Dp50VirtualFileEntry[] = [];
+  const dicomEntries: Dp50VirtualFileEntry[] = [];
 
   for (const entry of entries) {
     const fileName = getFileName(entry.relativePath);
     const fileNameLower = fileName.toLowerCase();
-    if (ASSET_MARKER_FILES.has(fileNameLower)) {
+    if (fileNameLower.endsWith('.dcm') || fileNameLower.endsWith('.dicom')) {
+      dicomEntries.push(entry);
+    } else if (ASSET_MARKER_FILES.has(fileNameLower)) {
       const dir = getDirName(entry.relativePath) || 'ROOT_ASSET';
       let fileMap = assetDirs.get(dir);
       if (!fileMap) {
@@ -321,6 +329,7 @@ export async function buildDp50ArchiveFromEntries(
       backend,
       dcmRegion,
       appXml,
+      dicom: null,
       machineMeasurements,
       frameTable,
       frameCount: hasRawBeamData ? layout.frameCount : 0,
@@ -369,6 +378,7 @@ export async function buildDp50ArchiveFromEntries(
       backend: null,
       dcmRegion: null,
       appXml: null,
+      dicom: null,
       machineMeasurements: [],
       frameTable: [],
       frameCount: 0,
@@ -378,6 +388,210 @@ export async function buildDp50ArchiveFromEntries(
       hasThumbnail: true,
       thumbnailUrl: imgEntry.getThumbnailUrl ? imgEntry.getThumbnailUrl() : null,
     });
+  }
+
+  // 6. Parse all native DICOM (.DCM) files (uncompressed RGB/Mono stills & encapsulated multi-frame JPEG cines)
+  if (dicomEntries.length > 0) {
+    let nextPatientIndex =
+      patients.reduce((max, p) => Math.max(max, p.patientIndex), 0) + 1;
+    let nextStudyIndex =
+      patients.reduce(
+        (max, p) => Math.max(max, ...p.studies.map((s) => s.studyIndex), 0),
+        0,
+      ) + 1;
+    let nextSeriesIndex =
+      patients.reduce(
+        (max, p) =>
+          Math.max(
+            max,
+            ...p.studies.flatMap((s) => s.series.map((sr) => sr.seriesIndex)),
+            0,
+          ),
+        0,
+      ) + 1;
+
+    const findOrCreateDicomPatient = (
+      patientId: string,
+      patientName: string,
+      patientSex: string,
+      birthDate: string | null,
+      studyDateDisplay: string,
+      studyId: string,
+      seriesPath: string,
+    ): { patient: Dp50PatientRecord; seriesIndex: number } => {
+      const normId = patientId.trim().toLowerCase();
+      const normName = patientName.trim().toLowerCase();
+      let found = patients.find(
+        (p) =>
+          (normId && p.patientId.trim().toLowerCase() === normId) ||
+          (normName && p.name.trim().toLowerCase() === normName),
+      );
+      if (!found) {
+        const pIdx = nextPatientIndex++;
+        const stIdx = nextStudyIndex++;
+        const srIdx = nextSeriesIndex++;
+        found = {
+          patientIndex: pIdx,
+          patientId: patientId || `DCM-${pIdx}`,
+          patientPath: seriesPath || 'DICOM',
+          name: patientName || `DICOM Patient #${pIdx}`,
+          owner: 'DICOM Export',
+          speciesCode: 0,
+          speciesLabel: 'Veterinary / DICOM',
+          sexCode: patientSex === 'Male' ? 1 : patientSex === 'Female' ? 2 : 0,
+          sexLabel: patientSex || 'Unspecified',
+          birthDate,
+          ageDisplay: null,
+          studies: [
+            {
+              studyIndex: stIdx,
+              patientIndex: pIdx,
+              studyId: studyId || `DCM-STUDY-${stIdx}`,
+              studyDateIso: null,
+              studyDateDisplay,
+              ageDisplay: null,
+              series: [
+                {
+                  seriesIndex: srIdx,
+                  studyIndex: stIdx,
+                  patientIndex: pIdx,
+                  seriesPath: seriesPath || 'DICOM',
+                  seriesId: `DCM-SERIES-${srIdx}`,
+                  seriesDateDisplay: studyDateDisplay,
+                  examModeRaw: 'DICOM_US',
+                  examLabel: 'Mindray DICOM Ultrasound',
+                  imageCount: 0,
+                  clipCount: 0,
+                  isComplete: true,
+                  isVerified: true,
+                  examFiles: [],
+                },
+              ],
+            },
+          ],
+        };
+        patients.push(found);
+      }
+      const firstSeries = found.studies[0]?.series[0];
+      return { patient: found, seriesIndex: firstSeries?.seriesIndex ?? 1 };
+    };
+
+    const parsedDicoms = await Promise.all(
+      dicomEntries.map(async (dcmEntry) => {
+        try {
+          const meta = await parseDicomMetadataLazy(dcmEntry.size, dcmEntry.readSlice);
+          return { entry: dcmEntry, meta };
+        } catch {
+          return null;
+        }
+      }),
+    );
+
+    let dcmInstanceCounter = 1;
+    for (const item of parsedDicoms) {
+      if (!item) continue;
+      const { entry: dcmEntry, meta } = item;
+      const fname = getFileName(dcmEntry.relativePath);
+      const baseAssetId = fname.replace(/\.[^.]+$/, '');
+      const assetId = existingAssetIds.has(baseAssetId) ? `${baseAssetId}_DCM` : baseAssetId;
+      existingAssetIds.add(assetId);
+
+      const dirName = getDirName(dcmEntry.relativePath) || 'DICOM';
+      const { patient, seriesIndex } = findOrCreateDicomPatient(
+        meta.patientId,
+        meta.patientName,
+        meta.patientSex,
+        meta.patientBirthDate,
+        meta.studyDateDisplay,
+        meta.studyInstanceUid.slice(-14) || meta.studyDate || 'DICOM',
+        dirName,
+      );
+
+      const isMultiFrame = meta.frameRanges.length > 1 || meta.numberOfFrames > 1;
+      const targetSeries = patient.studies[0]?.series[0];
+      if (targetSeries) {
+        if (isMultiFrame) targetSeries.clipCount += 1;
+        else targetSeries.imageCount += 1;
+        targetSeries.examFiles.push({
+          examFileIndex: 10000 + dcmInstanceCounter,
+          seriesIndex,
+          filename: fname,
+          assetId,
+          imgType: 'DCM',
+          savedDateDisplay: meta.studyDateDisplay,
+          fileLengthBytes: dcmEntry.size,
+          instanceNumber: dcmInstanceCounter++,
+          sopInstanceUid: meta.sopInstanceUid,
+          isKeyImage: false,
+        });
+      }
+
+      const dcmRegion = meta.usRegion
+        ? {
+            phyDeltaXCmPerPx: meta.usRegion.phyDeltaXCmPerPx,
+            phyDeltaYCmPerPx: meta.usRegion.phyDeltaYCmPerPx,
+            x0: meta.usRegion.x0,
+            x1: meta.usRegion.x1,
+            y0: meta.usRegion.y0,
+            y1: meta.usRegion.y1,
+            virX: Math.round((meta.usRegion.x0 + meta.usRegion.x1) / 2),
+            virY: meta.usRegion.y0,
+            examName: meta.studyDescription || 'DICOM US',
+            probeName: meta.modelName || 'DP-50 DICOM',
+          }
+        : null;
+
+      const loadDicomFrame = async (frameIndex: number): Promise<Dp50DicomDecodedFrame | null> => {
+        if (meta.frameRanges.length === 0) return null;
+        const clamped = Math.max(0, Math.min(meta.frameRanges.length - 1, frameIndex));
+        const range = meta.frameRanges[clamped];
+        const rawSlice = await dcmEntry.readSlice(range.offset, range.offset + range.length);
+        if (rawSlice.length === 0) return null;
+        if (meta.isJpeg) {
+          return {
+            kind: 'jpeg',
+            width: meta.columns,
+            height: meta.rows,
+            bytes: rawSlice,
+          };
+        }
+        const rgba = decodeUncompressedDicomFrameToRgba(rawSlice, meta);
+        return {
+          kind: 'rgba',
+          width: meta.columns,
+          height: meta.rows,
+          rgba,
+        };
+      };
+
+      assets.push({
+        assetId,
+        patientIndex: patient.patientIndex,
+        patientPath: patient.patientPath,
+        seriesPath: dirName,
+        assetType: 'DCM',
+        captureDateDisplay: meta.studyDateDisplay,
+        vm: null,
+        backend: null,
+        dcmRegion,
+        appXml: null,
+        dicom: meta,
+        machineMeasurements: [],
+        frameTable: meta.frameRanges.map((r) => ({
+          index: r.index,
+          frameSizeBytes: r.length,
+          byteOffset: r.offset,
+          flags: meta.isJpeg ? 0x4a50 : 0x5247,
+        })),
+        frameCount: meta.frameRanges.length,
+        declaredFrameCount: Math.max(meta.numberOfFrames, meta.frameRanges.length),
+        hasRawBeamData: false,
+        rawBeamSizeBytes: dcmEntry.size,
+        hasThumbnail: false,
+        thumbnailUrl: null,
+        loadDicomFrame,
+      });
+    }
   }
 
   // If user opened a standalone DP-50 asset folder without BASICINFO.PID, synthesize a patient group
@@ -414,7 +628,7 @@ export async function buildDp50ArchiveFromEntries(
                 seriesDateDisplay: first.captureDateDisplay,
                 examModeRaw: first.backend?.sysExamModeId ?? 'GENERAL',
                 examLabel: first.backend?.examModeCaption ?? 'Ultrasound',
-                imageCount: assets.filter((a) => a.assetType === 'FRM').length,
+                imageCount: assets.filter((a) => a.assetType === 'FRM' || a.assetType === 'DCM').length,
                 clipCount: assets.filter((a) => a.assetType === 'CIN').length,
                 isComplete: true,
                 isVerified: true,
@@ -428,11 +642,13 @@ export async function buildDp50ArchiveFromEntries(
     for (const a of assets) a.patientIndex = 1;
   }
 
-  // Sort assets: prioritize playable multi-frame CIN & measured FRM first, then raw FRM, then preview CIN / BMP
+  // Sort assets: prioritize playable multi-frame CIN/DCM & measured FRM first, then still DCM & raw FRM, then preview CIN / BMP
   assets.sort((a, b) => {
     const score = (x: Dp50AssetBundle) => {
+      if (x.assetType === 'DCM' && x.frameCount > 1) return 5;
       if (x.assetType === 'CIN' && x.hasRawBeamData && x.frameCount > 1) return 4;
       if (x.hasRawBeamData && x.machineMeasurements.length > 0) return 3;
+      if (x.assetType === 'DCM') return 3;
       if (x.hasRawBeamData) return 2;
       if (x.assetType === 'BMP') return 1;
       return 0;
@@ -505,7 +721,7 @@ export async function loadBundledDp50Sample(): Promise<Dp50BackupArchive> {
 
   return buildDp50ArchiveFromEntries(
     entries,
-    'Mindray DP-50 Vet Full Clinic Sample (4 Patients · 83 Captures)',
+    'Mindray DP-50 Vet Clinic Sample + DICOM (5 Patients · 87 Captures)',
     'bundled-sample',
   );
 }

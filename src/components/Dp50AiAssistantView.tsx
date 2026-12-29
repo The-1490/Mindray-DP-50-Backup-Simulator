@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Bot, Play, Send, Terminal } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Bot, Check, Copy, Link2, Play, Send, Terminal, Upload } from 'lucide-react';
 import type { Dp50BackupArchive } from '../lib/dp50BackupLoader';
 
 interface ChatMessage {
@@ -24,13 +24,25 @@ const SUGGESTED_PROMPTS = [
 
 const MCP_TOOLS = [
   {
+    name: 'get_patient_backup',
+    description:
+      'Return a specific patient backup bundle (metadata + raw DP-50 / .DCM files in base64, matching website uploads).',
+    sampleArgs: { patientName: '', includeFileContent: true },
+  },
+  {
+    name: 'send_patient_backup',
+    description:
+      'Send / upload a patient DP-50 or .DCM backup bundle via MCP into the live workstation store.',
+    sampleArgs: { bundleLabel: '', files: [] },
+  },
+  {
     name: 'list_dp50_patients',
-    description: 'List patients, studies, and series parsed from BASICINFO.PID & PRIVATE.PID.',
+    description: 'List all DP-50 & DICOM patients, studies, and series loaded in the store.',
     sampleArgs: {},
   },
   {
     name: 'inspect_dp50_exam',
-    description: 'Inspect VirtualMachine.txt, BackEndSystem.txt, DcmRegionPara.txt, and app.xml.',
+    description: 'Inspect VirtualMachine.txt, app.dat calipers, or DICOM 0018,6011 tags.',
     sampleArgs: { assetId: '' },
   },
   {
@@ -40,12 +52,12 @@ const MCP_TOOLS = [
   },
   {
     name: 'render_dp50_ultrasound_frame',
-    description: 'Run Mindray DP-50 Linear/Convex DSC and return a scan-converted PNG frame.',
+    description: 'Render a Mindray DP-50 raw beam frame (PNG) or DICOM frame (JPEG/PNG).',
     sampleArgs: { assetId: '', frameIndex: 0 },
   },
   {
     name: 'audit_dp50_backup',
-    description: 'Audit backup completeness, SQLite databases, and raw beamformer partitions.',
+    description: 'Audit backup completeness across DP-50 SQLite PIDs, raw beams, DICOMs & uploads.',
     sampleArgs: {},
   },
 ];
@@ -163,14 +175,34 @@ export const Dp50AiAssistantView: React.FC<Dp50AiAssistantViewProps> = ({
 
   // MCP tool tester state
   const [selectedTool, setSelectedTool] = useState(MCP_TOOLS[0].name);
+  const [selectedPatientName, setSelectedPatientName] = useState(
+    archive.patients[0]?.name ?? '',
+  );
   const [toolOutput, setToolOutput] = useState<string>('');
   const [toolImageUrl, setToolImageUrl] = useState<string | null>(null);
   const [toolBusy, setToolBusy] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const mcpUploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  const mcpEndpointUrl = useMemo(() => {
+    if (typeof window === 'undefined') return '/mcp';
+    return `${window.location.origin}/mcp`;
+  }, []);
 
   const activeAsset = useMemo(
     () => archive.assets.find((a) => a.assetId === selectedAssetId) ?? archive.assets[0] ?? null,
     [archive.assets, selectedAssetId],
   );
+
+  const handleCopyEndpoint = async () => {
+    try {
+      await navigator.clipboard.writeText(mcpEndpointUrl);
+      setCopiedUrl(true);
+      window.setTimeout(() => setCopiedUrl(false), 1800);
+    } catch {
+      // Ignore clipboard denials in sandboxed iframes
+    }
+  };
 
   const sendPrompt = async (promptText: string) => {
     const trimmed = promptText.trim();
@@ -234,94 +266,173 @@ export const Dp50AiAssistantView: React.FC<Dp50AiAssistantViewProps> = ({
     setBusy(false);
   };
 
-  const handleRunMcpTool = async () => {
+  const invokeMcpJsonRpc = async (toolName: string, args: Record<string, unknown>) => {
+    const res = await fetch('/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: Date.now(),
+        method: 'tools/call',
+        params: { name: toolName, arguments: args },
+      }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    const jsonLine = text
+      .split('\n')
+      .find((l) => l.startsWith('data: '))
+      ?.slice(6);
+    return JSON.parse(jsonLine ?? text);
+  };
+
+  const handleSendFilesViaMcp = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
     setToolBusy(true);
     setToolImageUrl(null);
+    try {
+      const filesPayload: Array<{ relativePath: string; contentBase64: string }> = [];
+      for (const f of Array.from(fileList)) {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        let binary = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+        }
+        const rel =
+          (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+        filesPayload.push({ relativePath: rel, contentBase64: btoa(binary) });
+      }
+      const parsed = await invokeMcpJsonRpc('send_patient_backup', {
+        bundleLabel: `web_upload_${Date.now()}`,
+        files: filesPayload,
+      });
+      const content = parsed?.result?.content ?? [];
+      const textBlocks = content
+        .filter((c: { type?: string }) => c.type === 'text')
+        .map((c: { text?: string }) => c.text)
+        .join('\n');
+      setToolOutput(textBlocks || JSON.stringify(parsed, null, 2));
+    } catch {
+      setToolOutput(
+        JSON.stringify(
+          {
+            note: 'Live MCP POST /mcp is available when running on the full-stack server (not static GitHub Pages).',
+            filesSelected: Array.from(fileList).map((f) => ({ name: f.name, sizeBytes: f.size })),
+          },
+          null,
+          2,
+        ),
+      );
+    } finally {
+      setToolBusy(false);
+      if (mcpUploadInputRef.current) mcpUploadInputRef.current.value = '';
+    }
+  };
+
+  const handleRunMcpTool = async () => {
+    if (selectedTool === 'send_patient_backup') {
+      mcpUploadInputRef.current?.click();
+      return;
+    }
+
+    setToolBusy(true);
+    setToolImageUrl(null);
+    const targetPatient = selectedPatientName || archive.patients[0]?.name || '';
     const args: Record<string, unknown> =
-      selectedTool === 'inspect_dp50_exam' ||
-      selectedTool === 'get_dp50_dsp_parameters' ||
-      selectedTool === 'render_dp50_ultrasound_frame'
-        ? { assetId: activeAsset?.assetId ?? '' }
-        : {};
+      selectedTool === 'get_patient_backup'
+        ? { patientName: targetPatient, includeFileContent: false }
+        : selectedTool === 'inspect_dp50_exam' ||
+            selectedTool === 'get_dp50_dsp_parameters' ||
+            selectedTool === 'render_dp50_ultrasound_frame'
+          ? { assetId: activeAsset?.assetId ?? '' }
+          : {};
     if (selectedTool === 'render_dp50_ultrasound_frame') {
       args.frameIndex = 0;
     }
 
     try {
-      const res = await fetch('/mcp', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: Date.now(),
-          method: 'tools/call',
-          params: { name: selectedTool, arguments: args },
-        }),
-      });
-      if (res.ok) {
-        const text = await res.text();
-        // Parse either direct JSON or SSE data: line
-        const jsonLine = text
-          .split('\n')
-          .find((l) => l.startsWith('data: '))
-          ?.slice(6);
-        const parsed = JSON.parse(jsonLine ?? text);
-        const content = parsed?.result?.content ?? [];
-        const imgBlock = content.find((c: { type?: string }) => c.type === 'image');
-        if (imgBlock?.data) {
-          setToolImageUrl(`data:${imgBlock.mimeType || 'image/png'};base64,${imgBlock.data}`);
-        }
-        const textBlocks = content
-          .filter((c: { type?: string }) => c.type === 'text')
-          .map((c: { text?: string }) => c.text)
-          .join('\n');
-        setToolOutput(textBlocks || JSON.stringify(parsed, null, 2));
-        setToolBusy(false);
-        return;
+      const parsed = await invokeMcpJsonRpc(selectedTool, args);
+      const content = parsed?.result?.content ?? [];
+      const imgBlock = content.find((c: { type?: string }) => c.type === 'image');
+      if (imgBlock?.data) {
+        setToolImageUrl(`data:${imgBlock.mimeType || 'image/png'};base64,${imgBlock.data}`);
       }
+      const textBlocks = content
+        .filter((c: { type?: string }) => c.type === 'text')
+        .map((c: { text?: string }) => c.text)
+        .join('\n');
+      setToolOutput(textBlocks || JSON.stringify(parsed, null, 2));
+      setToolBusy(false);
+      return;
     } catch {
       // Static GitHub Pages fallback
     }
 
     // Client-side deterministic preview of the MCP payload on GitHub Pages
+    const matchedPatient =
+      archive.patients.find((p) => p.name === targetPatient) ?? archive.patients[0] ?? null;
     const localResult =
-      selectedTool === 'list_dp50_patients'
+      selectedTool === 'get_patient_backup' && matchedPatient
         ? {
             machineType: archive.machineType,
-            patients: archive.patients.map((p) => ({
-              patientIndex: p.patientIndex,
-              patientId: p.patientId,
-              name: p.name,
-              species: p.speciesLabel,
-              sex: p.sexLabel,
-              age: p.ageDisplay,
-              studyCount: p.studies.length,
-            })),
+            patient: {
+              patientIndex: matchedPatient.patientIndex,
+              patientId: matchedPatient.patientId,
+              name: matchedPatient.name,
+              species: matchedPatient.speciesLabel,
+              sex: matchedPatient.sexLabel,
+            },
+            assets: archive.assets
+              .filter((a) => a.patientIndex === matchedPatient.patientIndex)
+              .map((a) => ({
+                assetId: a.assetId,
+                assetType: a.assetType,
+                frameCount: a.frameCount,
+                machineMeasurements: a.machineMeasurements.length,
+              })),
+            note: 'Base64 file transfer active on live server POST /mcp endpoint.',
           }
-        : selectedTool === 'inspect_dp50_exam' && activeAsset
+        : selectedTool === 'list_dp50_patients'
           ? {
-              assetId: activeAsset.assetId,
-              assetType: activeAsset.assetType,
-              captureDate: activeAsset.captureDateDisplay,
-              vm: activeAsset.vm,
-              appXml: activeAsset.appXml,
+              machineType: archive.machineType,
+              patients: archive.patients.map((p) => ({
+                patientIndex: p.patientIndex,
+                patientId: p.patientId,
+                name: p.name,
+                species: p.speciesLabel,
+                sex: p.sexLabel,
+                age: p.ageDisplay,
+                studyCount: p.studies.length,
+              })),
             }
-          : selectedTool === 'get_dp50_dsp_parameters' && activeAsset
+          : selectedTool === 'inspect_dp50_exam' && activeAsset
             ? {
                 assetId: activeAsset.assetId,
-                backend: activeAsset.backend,
-                dcmRegion: activeAsset.dcmRegion,
+                assetType: activeAsset.assetType,
+                captureDate: activeAsset.captureDateDisplay,
+                vm: activeAsset.vm,
+                dicom: activeAsset.dicom,
+                appXml: activeAsset.appXml,
               }
-            : {
-                machineType: archive.machineType,
-                source: archive.sourceLabel,
-                patients: archive.patients.length,
-                assets: archive.assets.length,
-                rawBeamAssets: archive.assets.filter((a) => a.hasRawBeamData).length,
-              };
+            : selectedTool === 'get_dp50_dsp_parameters' && activeAsset
+              ? {
+                  assetId: activeAsset.assetId,
+                  backend: activeAsset.backend,
+                  dcmRegion: activeAsset.dcmRegion,
+                  dicomUsRegion: activeAsset.dicom?.usRegion ?? null,
+                }
+              : {
+                  machineType: archive.machineType,
+                  source: archive.sourceLabel,
+                  patients: archive.patients.length,
+                  assets: archive.assets.length,
+                  dicomAssets: archive.assets.filter((a) => a.assetType === 'DCM').length,
+                  rawBeamAssets: archive.assets.filter((a) => a.hasRawBeamData).length,
+                };
 
     if (selectedTool === 'render_dp50_ultrasound_frame' && activeAsset?.thumbnailUrl) {
       setToolImageUrl(activeAsset.thumbnailUrl);
@@ -418,19 +529,52 @@ export const Dp50AiAssistantView: React.FC<Dp50AiAssistantViewProps> = ({
         </div>
       </div>
 
-      {/* Right: Direct DP-50 MCP Tool Inspector */}
-      <aside className="hidden w-96 shrink-0 flex-col bg-[#0D121B] lg:flex">
+      {/* Right: Gemini Connector MCP Server & Direct Tool Inspector */}
+      <aside className="hidden w-[420px] shrink-0 flex-col bg-[#0D121B] lg:flex">
         <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
           <div className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-cyan-400" />
             <span className="text-xs font-semibold tracking-wider text-slate-300 uppercase">
-              DP-50 MCP Tools
+              Gemini Connector MCP
             </span>
           </div>
-          <span className="font-mono text-[10px] text-slate-500">/mcp · stdio</span>
+          <span className="font-mono text-[10px] text-emerald-400">Streamable HTTP</span>
         </div>
 
+        <input
+          ref={mcpUploadInputRef}
+          type="file"
+          multiple
+          onChange={(e) => void handleSendFilesViaMcp(e.target.files)}
+          className="hidden"
+        />
+
         <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+          {/* Copyable MCP Connector Endpoint */}
+          <div className="rounded border border-cyan-500/30 bg-[#07090E] p-2.5 space-y-1.5">
+            <div className="flex items-center justify-between text-[10px] font-mono uppercase text-slate-400">
+              <span className="inline-flex items-center gap-1 text-cyan-300">
+                <Link2 className="h-3 w-3" />
+                MCP Endpoint URL
+              </span>
+              <span>POST /mcp · CORS</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <code className="flex-1 truncate rounded bg-[#0D121B] px-2 py-1 font-mono text-[11px] text-slate-200">
+                {mcpEndpointUrl}
+              </code>
+              <button
+                type="button"
+                onClick={() => void handleCopyEndpoint()}
+                title="Copy MCP endpoint URL for Gemini Connector"
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#0D121B] px-2 py-1 text-[11px] text-slate-300 hover:border-cyan-500 hover:text-cyan-300"
+              >
+                {copiedUrl ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                {copiedUrl ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          </div>
+
           <div className="space-y-1.5">
             {MCP_TOOLS.map((t) => (
               <button
@@ -443,11 +587,41 @@ export const Dp50AiAssistantView: React.FC<Dp50AiAssistantViewProps> = ({
                     : 'border-slate-800 bg-[#07090E] hover:border-slate-700'
                 }`}
               >
-                <div className="font-mono text-xs font-medium text-cyan-300">{t.name}</div>
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-xs font-medium text-cyan-300">{t.name}</span>
+                  {(t.name === 'get_patient_backup' || t.name === 'send_patient_backup') && (
+                    <span className="font-mono text-[9px] uppercase text-emerald-400">
+                      Connector
+                    </span>
+                  )}
+                </div>
                 <div className="mt-0.5 text-[11px] text-slate-400">{t.description}</div>
               </button>
             ))}
           </div>
+
+          {selectedTool === 'get_patient_backup' && archive.patients.length > 0 && (
+            <div className="space-y-1">
+              <label
+                htmlFor="mcp-patient-select"
+                className="block font-mono text-[10px] uppercase text-slate-400"
+              >
+                Target Patient Backup
+              </label>
+              <select
+                id="mcp-patient-select"
+                value={selectedPatientName || archive.patients[0]?.name || ''}
+                onChange={(e) => setSelectedPatientName(e.target.value)}
+                className="w-full rounded border border-slate-700 bg-[#07090E] px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+              >
+                {archive.patients.map((p) => (
+                  <option key={p.patientIndex} value={p.name}>
+                    #{p.patientIndex} {p.name} ({p.patientId})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <button
             type="button"
@@ -455,15 +629,23 @@ export const Dp50AiAssistantView: React.FC<Dp50AiAssistantViewProps> = ({
             onClick={handleRunMcpTool}
             className="flex w-full items-center justify-center gap-1.5 rounded border border-cyan-500/60 bg-cyan-500/15 py-2 text-xs font-medium text-cyan-300 hover:bg-cyan-500/25 disabled:opacity-40"
           >
-            <Play className="h-3.5 w-3.5" />
-            {toolBusy ? 'Executing MCP tool...' : `Invoke ${selectedTool}`}
+            {selectedTool === 'send_patient_backup' ? (
+              <Upload className="h-3.5 w-3.5" />
+            ) : (
+              <Play className="h-3.5 w-3.5" />
+            )}
+            {toolBusy
+              ? 'Executing MCP tool...'
+              : selectedTool === 'send_patient_backup'
+                ? 'Choose Backup / .DCM Files & Send via MCP'
+                : `Invoke ${selectedTool}`}
           </button>
 
           {toolImageUrl && (
             <div className="overflow-hidden rounded border border-slate-800 bg-black">
               <img
                 src={toolImageUrl}
-                alt="MCP scan-converted DP-50 ultrasound frame"
+                alt="MCP rendered ultrasound frame"
                 className="w-full object-contain"
               />
             </div>

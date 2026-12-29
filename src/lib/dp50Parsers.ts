@@ -1,4 +1,5 @@
 import { PureSqliteDatabase, type SqliteRow } from './sqliteReader';
+import type { Dp50DicomDecodedFrame, Dp50DicomMeta } from './dicomParser';
 
 export interface MindrayDataTreeNode {
   name: string;
@@ -134,7 +135,7 @@ export interface Dp50PrivateExamFile {
   seriesIndex: number;
   filename: string;
   assetId: string;
-  imgType: 'FRM' | 'CIN' | 'BMP';
+  imgType: 'FRM' | 'CIN' | 'BMP' | 'DCM';
   savedDateDisplay: string;
   fileLengthBytes: number;
   instanceNumber: number;
@@ -175,17 +176,18 @@ export interface Dp50AssetBundle {
   patientIndex: number | null;
   patientPath: string;
   seriesPath: string;
-  assetType: 'FRM' | 'CIN' | 'BMP';
+  assetType: 'FRM' | 'CIN' | 'BMP' | 'DCM';
   captureDateDisplay: string;
   vm: Dp50VirtualMachineParams | null;
   backend: Dp50BackEndParams | null;
   dcmRegion: Dp50DcmRegionParams | null;
   appXml: Dp50AppXmlInfo | null;
+  dicom: Dp50DicomMeta | null;
   machineMeasurements: Dp50MachineMeasurement[];
   frameTable: Dp50FrameIndexEntry[];
-  /** Number of playable raw beam frames actually available in BC_CinePartition0.bin */
+  /** Number of playable raw beam or DICOM frames actually available */
   frameCount: number;
-  /** Number of frames declared in VirtualMachine.bin / header (e.g. 410 for full clinic cine) */
+  /** Number of frames declared in VirtualMachine.bin / DICOM header */
   declaredFrameCount: number;
   hasRawBeamData: boolean;
   rawBeamSizeBytes: number;
@@ -193,6 +195,8 @@ export interface Dp50AssetBundle {
   thumbnailUrl: string | null;
   /** Lazily loads one raw frame (header + beam lines) from File.slice() or fetched URL */
   loadRawFrameBytes?: (frameIndex: number) => Promise<Uint8Array | null>;
+  /** Lazily loads one DICOM frame (uncompressed RGBA or encapsulated JPEG bytes) */
+  loadDicomFrame?: (frameIndex: number) => Promise<Dp50DicomDecodedFrame | null>;
 }
 
 const UNIX_EPOCH_MINDRAY_MS = 2440588 * 86400000;
