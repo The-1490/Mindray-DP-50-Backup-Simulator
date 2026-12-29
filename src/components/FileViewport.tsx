@@ -11,6 +11,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { workspaceService } from '../lib/workspaceService';
 import type { WorkspaceFileItem } from '../types/api';
 
 interface FileViewportProps {
@@ -85,21 +86,29 @@ export function FileViewport({
     return () => window.clearInterval(timer);
   }, [isPlaying, file.frameCount, fps]);
 
-  // Load current frame into canvas
+  // Load current frame into canvas (supports both live server and static GitHub Pages browser decoding)
   useEffect(() => {
     if (!file.hasPixelData) return;
     let cancelled = false;
     setImageError(null);
 
-    const params = new URLSearchParams();
-    if (file.formatKind === 'raw-binary-container') {
-      params.set('width', String(rawWidth));
-      params.set('height', String(rawHeight));
-      params.set('offset', String(rawOffset));
-      params.set('pixelFormat', rawPixelFormat);
+    const frameSource = workspaceService.getFrameSource(
+      file.filename,
+      frameIndex,
+      file.formatKind === 'raw-binary-container'
+        ? {
+            width: rawWidth,
+            height: rawHeight,
+            offset: rawOffset,
+            pixelFormat: rawPixelFormat,
+          }
+        : undefined,
+    );
+
+    if (!frameSource) {
+      setImageError('Frame payload could not be decoded with current parameters.');
+      return;
     }
-    const qs = params.toString();
-    const url = `/api/files/${encodeURIComponent(file.filename)}/frame/${frameIndex}${qs ? `?${qs}` : ''}`;
 
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -121,10 +130,11 @@ export function FileViewport({
         setImageError('Frame payload could not be decoded with current parameters.');
       }
     };
-    img.src = url;
+    img.src = frameSource.url;
 
     return () => {
       cancelled = true;
+      frameSource.revoke();
     };
   }, [
     file.filename,

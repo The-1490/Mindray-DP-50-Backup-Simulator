@@ -340,3 +340,44 @@ test('stdio MCP server (src/mcp/stdio.ts) responds to initialize and tools/list 
     child.kill();
   }
 });
+
+test('GitHub Pages static BrowserCinFrmWorkspace parses samples, binary demos, and MCP JSON-RPC offline', async () => {
+  const { BrowserCinFrmWorkspace } = await import('../src/lib/clientWorkspace.ts');
+  const ws = new BrowserCinFrmWorkspace();
+
+  // 10 bundled samples load immediately without a backend
+  assert.equal(ws.listFiles().length, 10);
+  const tl = ws.getTimeline();
+  assert.equal(tl.sessions.length, 2);
+
+  // Binary demo generation + frame extraction work in-browser
+  ws.addSyntheticSpecimens();
+  const loopFrame = ws.extractFrame('DEMO_ULTRASOUND_LOOP_SMP.CIN', 1);
+  assert.ok(loopFrame);
+  assert.equal(loopFrame.mimeType, 'image/png');
+  assert.equal(loopFrame.totalFrames, 6);
+
+  // MCP JSON-RPC 2.0 works completely client-side
+  const toolsList = ws.handleJsonRpc({ id: 1, method: 'tools/list', params: {} }) as {
+    result?: { tools?: Array<{ name: string }> };
+  };
+  assert.equal(toolsList.result?.tools?.length, 6);
+
+  const frameRpc = ws.handleJsonRpc({
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'extract_frame_preview',
+      arguments: { filename: 'DEMO_PHANTOM_CINEON.CIN', frameIndex: 0 },
+    },
+  }) as { result?: { content?: Array<{ type: string; mimeType?: string }> } };
+  const imgBlock = frameRpc.result?.content?.find((c) => c.type === 'image');
+  assert.ok(imgBlock);
+  assert.equal(imgBlock?.mimeType, 'image/png');
+
+  // Local diagnostic analyst runs real MCP tools cleanly
+  const diag = ws.runLocalMcpDiagnostic('Audit toàn bộ file CIN/FRM');
+  assert.ok(diag.toolTrace.length >= 2);
+  assert.ok(diag.answer.includes('SMP'));
+});
+

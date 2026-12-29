@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Send, Trash2 } from 'lucide-react';
+import { workspaceService, type RuntimeMode } from '../lib/workspaceService';
 import type { GeminiChatTurn, McpToolTraceItem, WorkspaceFileItem } from '../types/api';
 
 interface GeminiAnalystViewProps {
   files: WorkspaceFileItem[];
   focusedFilename: string | null;
   pendingPrompt: string | null;
+  runtimeMode: RuntimeMode;
   onConsumePendingPrompt: () => void;
 }
 
@@ -73,6 +75,7 @@ export function GeminiAnalystView({
   files,
   focusedFilename,
   pendingPrompt,
+  runtimeMode,
   onConsumePendingPrompt,
 }: GeminiAnalystViewProps) {
   const [turns, setTurns] = useState<GeminiChatTurn[]>([]);
@@ -96,19 +99,11 @@ export function GeminiAnalystView({
     setLoading(true);
 
     try {
-      const res = await fetch('/api/gemini/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt: clean,
-          focusedFilename: focusedFilename ?? undefined,
-          history: nextHistory,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `Request failed with HTTP ${res.status}`);
-      }
+      const data = await workspaceService.runGeminiOrLocalMcp(
+        clean,
+        nextHistory,
+        focusedFilename ?? undefined,
+      );
 
       const assistantTurn: GeminiChatTurn = {
         id: `a-${Date.now()}`,
@@ -149,7 +144,9 @@ export function GeminiAnalystView({
       {/* Sub-header */}
       <div className="flex items-center justify-between gap-4 px-6 py-3 border-b border-slate-800 bg-[#0A0E16]">
         <div className="flex items-center gap-3 text-xs">
-          <span className="font-semibold text-slate-100">Gemini + MCP Analyst</span>
+          <span className="font-semibold text-slate-100">
+            {runtimeMode === 'server' ? 'Gemini + MCP Analyst' : 'MCP Diagnostic Analyst (GitHub Pages)'}
+          </span>
           <span className="text-slate-600" aria-hidden="true">·</span>
           <span className="text-slate-400 font-mono tabular-nums">
             {files.length} files indexed · 6 MCP tools active

@@ -52,6 +52,18 @@ Set `GEMINI_API_KEY` in your environment (see `.env.example`) to enable the in-a
 }
 ```
 
+## GitHub Pages (Static Web Deployment)
+
+This repository includes `.github/workflows/deploy-pages.yml` and a full in-browser parser + MCP JSON-RPC engine so the viewer runs directly on **GitHub Pages** without a Node server:
+
+1. Push the repository to GitHub (`main` branch).
+2. Open **Settings → Pages → Build and deployment → Source** and select **GitHub Actions**.
+3. Once deployed, open the GitHub Pages URL to:
+   - Inspect the 10 bundled Mindray `.FRM`/`.CIN` sample files immediately.
+   - Drag and drop local `.CIN`, `.FRM`, or companion `.PNG`/`.JPG`/`.BMP` files anywhere on the window.
+   - Generate and play binary Kodak Cineon & 6-frame Ultrasound `.CIN` loops with crosshair pixel probing and PNG/JSON export.
+   - Test Study Timeline, Side-by-Side Diff, and all 6 MCP tools via the in-browser JSON-RPC console.
+
 ## Testing
 
 ```bash

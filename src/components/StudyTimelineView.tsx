@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ArrowRightLeft, ExternalLink } from 'lucide-react';
+import { workspaceService } from '../lib/workspaceService';
 import type { ComparisonReport, TimelineReport, WorkspaceFileItem } from '../types/api';
 
 interface StudyTimelineViewProps {
@@ -40,13 +41,7 @@ export function StudyTimelineView({
     setCompareLoading(true);
     setCompareError(null);
     try {
-      const res = await fetch('/api/study/compare', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fileA, fileB }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Comparison failed');
+      const data = await workspaceService.compareFiles(fileA, fileB);
       setComparison(data);
     } catch (err) {
       setCompareError(err instanceof Error ? err.message : 'Comparison error');

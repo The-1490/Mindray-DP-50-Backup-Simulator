@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CloudDownload,
+  Download,
   FlaskConical,
+  FolderOpen,
   RotateCcw,
   Search,
   Trash2,
@@ -12,31 +14,17 @@ import { GeminiAnalystView } from './components/GeminiAnalystView';
 import { HexInspector } from './components/HexInspector';
 import { McpConsoleView } from './components/McpConsoleView';
 import { StudyTimelineView } from './components/StudyTimelineView';
-import type {
-  FileDetailResponse,
-  FilesListResponse,
-  HexDumpData,
-  TimelineReport,
-  WorkspaceFileItem,
-} from './types/api';
+import { workspaceService, type RuntimeMode } from './lib/workspaceService';
+import type { HexDumpData, TimelineReport, WorkspaceFileItem } from './types/api';
 
 type WorkspaceTab = 'inspector' | 'timeline' | 'mcp' | 'gemini';
 
 const DEFAULT_DRIVE_FOLDER_URL =
   'https://drive.google.com/drive/folders/1jg2erEYNKtUekly6bYLn4LoVcGxxZQy_?usp=sharing';
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('inspector');
+  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>('browser-static');
   const [files, setFiles] = useState<WorkspaceFileItem[]>([]);
   const [timeline, setTimeline] = useState<TimelineReport | null>(null);
   const [selectedFilename, setSelectedFilename] = useState<string | null>(null);
@@ -50,20 +38,22 @@ export default function App() {
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
-  // Google Drive import drawer state
+  // Google Drive import drawer state (available when connected to Node server)
   const [showDriveImport, setShowDriveImport] = useState(false);
   const [driveUrl, setDriveUrl] = useState(DEFAULT_DRIVE_FOLDER_URL);
   const [pendingGeminiPrompt, setPendingGeminiPrompt] = useState<string | null>(null);
 
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
 
   const loadWorkspaceFiles = useCallback(async (preferredFilename?: string) => {
     setLoadingList(true);
     try {
-      const res = await fetch('/api/files');
-      const data: FilesListResponse = await res.json();
-      if (!res.ok) throw new Error('Failed to load workspace files.');
+      const detected = await workspaceService.detectRuntime();
+      setRuntimeMode(detected);
+      const data = await workspaceService.listFiles();
       setFiles(data.files);
       setTimeline(data.timeline);
       setSelectedFilename((prev) => {
@@ -74,7 +64,7 @@ export default function App() {
         return data.files[0]?.filename ?? null;
       });
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Unable to fetch files.');
+      setBannerError(err instanceof Error ? err.message : 'Unable to load workspace files.');
     } finally {
       setLoadingList(false);
     }
@@ -82,9 +72,7 @@ export default function App() {
 
   const loadFileDetail = useCallback(async (filename: string) => {
     try {
-      const res = await fetch(`/api/files/${encodeURIComponent(filename)}?offset=0&length=512`);
-      const data: FileDetailResponse = await res.json();
-      if (!res.ok) throw new Error('Could not inspect file.');
+      const data = await workspaceService.getFileDetail(filename, 0, 512);
       setSelectedFileDetail(data.metadata);
       setHexDump(data.hex);
       setSelectedSpanIndex(null);
@@ -112,35 +100,30 @@ export default function App() {
     window.setTimeout(() => setBannerSuccess(null), 4000);
   };
 
-  const handleUploadFiles = async (fileList: FileList | null) => {
+  const ingestLocalFiles = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0) return;
-    setBusyMessage('Uploading and parsing files...');
+    setBusyMessage('Opening and parsing files...');
     setBannerError(null);
     try {
-      const payload: Array<{ filename: string; base64: string }> = [];
-      for (const f of Array.from(fileList)) {
+      const list = Array.from(fileList);
+      const items: Array<{ filename: string; bytes: Uint8Array }> = [];
+      for (const f of list) {
         const buf = await f.arrayBuffer();
-        payload.push({ filename: f.name, base64: arrayBufferToBase64(buf) });
+        items.push({ filename: f.name, bytes: new Uint8Array(buf) });
       }
-      const res = await fetch('/api/files/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ files: payload }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Upload failed.');
+      const data = await workspaceService.uploadFiles(items);
       setFiles(data.files);
       setTimeline(data.timeline);
-      const firstCinFrm = payload.find((p) => /\.(cin|frm)$/i.test(p.filename));
+      const firstCinFrm = items.find((p) => /\.(cin|frm)$/i.test(p.filename));
       if (firstCinFrm) {
         setSelectedFilename(firstCinFrm.filename);
       } else if (selectedFilename) {
         await loadFileDetail(selectedFilename);
       }
       setActiveTab('inspector');
-      showNotice(`Uploaded ${payload.length} file(s) into workspace.`);
+      showNotice(`Loaded ${items.length} file(s) into workspace.`);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Upload failed.');
+      setBannerError(err instanceof Error ? err.message : 'Could not open file(s).');
     } finally {
       setBusyMessage(null);
     }
@@ -154,15 +137,9 @@ export default function App() {
     setBannerError(null);
     try {
       const buf = await pickedFile.arrayBuffer();
-      const res = await fetch('/api/files/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          files: [{ filename: linkedName, base64: arrayBufferToBase64(buf) }],
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to link companion image.');
+      const data = await workspaceService.uploadFiles([
+        { filename: linkedName, bytes: new Uint8Array(buf) },
+      ]);
       setFiles(data.files);
       setTimeline(data.timeline);
       if (selectedFilename) {
@@ -180,13 +157,7 @@ export default function App() {
     setBusyMessage('Importing files from Google Drive...');
     setBannerError(null);
     try {
-      const res = await fetch('/api/files/import-drive', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: driveUrl }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Google Drive import failed.');
+      const data = await workspaceService.importDriveFolder(driveUrl);
       setFiles(data.files);
       setTimeline(data.timeline);
       setShowDriveImport(false);
@@ -202,12 +173,10 @@ export default function App() {
   };
 
   const handleGenerateDemo = async () => {
-    setBusyMessage('Generating binary Kodak Cineon and multi-frame ultrasound CIN specimens...');
+    setBusyMessage('Generating binary Kodak Cineon and 6-frame ultrasound CIN specimens...');
     setBannerError(null);
     try {
-      const res = await fetch('/api/files/generate-demo', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to generate binary demo files.');
+      const data = await workspaceService.generateBinaryDemo();
       setFiles(data.files);
       setTimeline(data.timeline);
       setSelectedFilename('DEMO_ULTRASOUND_LOOP_SMP.CIN');
@@ -222,9 +191,7 @@ export default function App() {
 
   const handleDeleteFile = async (filename: string) => {
     try {
-      const res = await fetch(`/api/files/${encodeURIComponent(filename)}`, { method: 'DELETE' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Delete failed.');
+      const data = await workspaceService.deleteFile(filename);
       setFiles(data.files);
       setTimeline(data.timeline);
       if (selectedFilename === filename) {
@@ -236,11 +203,9 @@ export default function App() {
   };
 
   const handleResetSamples = async () => {
-    setBusyMessage('Restoring 10 Google Drive sample files...');
+    setBusyMessage('Restoring 10 Mindray sample files...');
     try {
-      const res = await fetch('/api/files/reset', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error('Reset failed.');
+      const data = await workspaceService.resetSamples();
       setFiles(data.files);
       setTimeline(data.timeline);
       setSelectedFilename(data.files[0]?.filename ?? null);
@@ -252,12 +217,57 @@ export default function App() {
     }
   };
 
+  const handleExportReportJson = () => {
+    if (!selectedFileDetail) return;
+    const blob = new Blob(
+      [JSON.stringify({ metadata: selectedFileDetail, hex: hexDump }, null, 2)],
+      { type: 'application/json' },
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${selectedFileDetail.filename}.inspection.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleAskGeminiAboutFile = (filename: string) => {
     setSelectedFilename(filename);
     setPendingGeminiPrompt(
       `Hãy dùng MCP để phân tích chi tiết file "${filename}": kiểm tra cấu trúc header, dump hex, trích xuất khung hình (nếu có dữ liệu pixel) và đối chiếu trong timeline chung của study.`,
     );
     setActiveTab('gemini');
+  };
+
+  // Full-window Drag & Drop handlers for effortless file testing on GitHub Pages
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    if (e.dataTransfer.types.includes('Files')) {
+      setIsDraggingFiles(true);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void ingestLocalFiles(e.dataTransfer.files);
+    }
   };
 
   const filteredFiles = files.filter((f) => {
@@ -272,7 +282,28 @@ export default function App() {
   });
 
   return (
-    <div className="h-screen flex flex-col bg-[#07090E] text-slate-100 overflow-hidden">
+    <div
+      onDragEnter={handleDragEnter}
+      onDragLeave={handleDragLeave}
+      onDragOver={handleDragOver}
+      onDrop={handleDrop}
+      className="relative h-screen flex flex-col bg-[#07090E] text-slate-100 overflow-hidden"
+    >
+      {/* Full-Window Drag & Drop Overlay */}
+      {isDraggingFiles && (
+        <div className="fixed inset-0 z-50 bg-[#07090E]/90 flex items-center justify-center p-8 pointer-events-none">
+          <div className="max-w-md w-full border border-dashed border-cyan-400 bg-[#0D131F] rounded-lg p-10 text-center space-y-3">
+            <FolderOpen className="w-8 h-8 text-cyan-400 mx-auto" />
+            <div className="text-base font-semibold text-slate-100">
+              Drop .CIN, .FRM, or companion images to open
+            </div>
+            <p className="text-xs text-slate-400">
+              Files are parsed locally in-browser on GitHub Pages or synced when connected to the Node server.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Strict 3-Zone Top Bar Contract */}
       <header className="h-14 shrink-0 flex items-center justify-between gap-8 px-6 border-b border-slate-800 bg-[#0A0E16]">
         {/* Zone 1: Single-line brand wordmark */}
@@ -320,7 +351,7 @@ export default function App() {
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-cyan-500 text-slate-950 rounded-md hover:bg-cyan-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" />
-            Upload Files
+            Open Files
           </button>
           <input
             ref={fileUploadRef}
@@ -328,7 +359,7 @@ export default function App() {
             multiple
             accept=".cin,.CIN,.frm,.FRM,.png,.jpg,.jpeg,.bmp,.webp"
             onChange={(e) => {
-              void handleUploadFiles(e.target.files);
+              void ingestLocalFiles(e.target.files);
               e.target.value = '';
             }}
             className="hidden"
@@ -412,7 +443,7 @@ export default function App() {
                 <div className="p-4 text-xs text-slate-500 font-mono">Loading workspace...</div>
               ) : filteredFiles.length === 0 ? (
                 <div className="p-4 text-xs text-slate-500">
-                  No matching CIN or FRM files.
+                  No matching CIN or FRM files. Drop files anywhere to open.
                 </div>
               ) : (
                 filteredFiles.map((item) => {
@@ -421,9 +452,7 @@ export default function App() {
                     <div
                       key={item.filename}
                       className={`group flex items-start justify-between gap-2 px-4 py-3 transition-colors ${
-                        isSelected
-                          ? 'bg-cyan-500/10'
-                          : 'hover:bg-slate-800/30'
+                        isSelected ? 'bg-cyan-500/10' : 'hover:bg-slate-800/30'
                       }`}
                     >
                       <button
@@ -475,6 +504,11 @@ export default function App() {
 
             {/* Bottom Utility Actions */}
             <div className="p-3.5 border-t border-slate-800 bg-[#080C12] space-y-2">
+              <div className="text-[11px] text-slate-500 font-mono">
+                Drop .CIN / .FRM / images anywhere ·{' '}
+                {runtimeMode === 'server' ? 'Server Engine' : 'GitHub Pages Engine'}
+              </div>
+
               {showDriveImport ? (
                 <div className="space-y-2">
                   <input
@@ -503,14 +537,16 @@ export default function App() {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setShowDriveImport(true)}
-                    className="w-full inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-200 border border-slate-800 bg-[#0D121B] rounded hover:border-slate-700 transition-colors cursor-pointer"
-                  >
-                    <CloudDownload className="w-3.5 h-3.5 text-cyan-400" />
-                    Import Google Drive Folder
-                  </button>
+                  {runtimeMode === 'server' && (
+                    <button
+                      type="button"
+                      onClick={() => setShowDriveImport(true)}
+                      className="w-full inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-200 border border-slate-800 bg-[#0D121B] rounded hover:border-slate-700 transition-colors cursor-pointer"
+                    >
+                      <CloudDownload className="w-3.5 h-3.5 text-cyan-400" />
+                      Import Google Drive Folder
+                    </button>
+                  )}
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
@@ -554,6 +590,14 @@ export default function App() {
                       <span>Entropy {selectedFileDetail.entropyBitsPerByte} b/B</span>
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={handleExportReportJson}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-300 border border-slate-700 rounded hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export JSON
+                  </button>
                 </div>
 
                 {/* Primary Viewport */}
@@ -575,8 +619,18 @@ export default function App() {
                 />
               </>
             ) : (
-              <div className="flex-1 flex items-center justify-center p-8 text-sm text-slate-400">
-                Upload or select a .CIN or .FRM file from the workspace rail to inspect.
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
+                <FolderOpen className="w-8 h-8 text-slate-500" />
+                <div className="text-sm text-slate-300">
+                  Drag and drop .CIN or .FRM files here, or open files from disk.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => fileUploadRef.current?.click()}
+                  className="px-4 py-2 text-xs font-semibold bg-cyan-500 text-slate-950 rounded-md hover:bg-cyan-400 cursor-pointer"
+                >
+                  Open Local Files
+                </button>
               </div>
             )}
           </main>
@@ -594,13 +648,14 @@ export default function App() {
         />
       )}
 
-      {activeTab === 'mcp' && <McpConsoleView files={files} />}
+      {activeTab === 'mcp' && <McpConsoleView files={files} runtimeMode={runtimeMode} />}
 
       {activeTab === 'gemini' && (
         <GeminiAnalystView
           files={files}
           focusedFilename={selectedFilename}
           pendingPrompt={pendingGeminiPrompt}
+          runtimeMode={runtimeMode}
           onConsumePendingPrompt={() => setPendingGeminiPrompt(null)}
         />
       )}

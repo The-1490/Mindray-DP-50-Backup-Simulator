@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import { Check, Copy, Play } from 'lucide-react';
+import { workspaceService, type RuntimeMode } from '../lib/workspaceService';
 import type { WorkspaceFileItem } from '../types/api';
 
 interface McpConsoleViewProps {
   files: WorkspaceFileItem[];
+  runtimeMode: RuntimeMode;
 }
 
 type RpcMethod =
@@ -17,6 +19,7 @@ type RpcMethod =
 interface McpResponseEnvelope {
   httpStatus: number;
   latencyMs: number;
+  transport: string;
   requestPayload: unknown;
   responseBody: unknown;
   imageBlocks: Array<{ mimeType: string; data: string }>;
@@ -31,7 +34,7 @@ const TOOL_DEFAULTS: Record<string, (firstFile: string, secondFile: string) => R
   compare_cin_frm_files: (f1, f2) => ({ fileA: f1, fileB: f2 }),
 };
 
-export function McpConsoleView({ files }: McpConsoleViewProps) {
+export function McpConsoleView({ files, runtimeMode }: McpConsoleViewProps) {
   const firstFile = files[0]?.filename ?? '202612191037150001SMP.FRM';
   const secondFile = files[1]?.filename ?? '202612191037160002SMP.CIN';
 
@@ -39,6 +42,7 @@ export function McpConsoleView({ files }: McpConsoleViewProps) {
   const [toolName, setToolName] = useState<string>('analyze_study_timeline');
   const [resourceUri, setResourceUri] = useState<string>('cin-frm://workspace/manifest');
   const [argsJson, setArgsJson] = useState<string>('{}');
+  const [customMcpUrl, setCustomMcpUrl] = useState<string>('');
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<McpResponseEnvelope | null>(null);
@@ -113,39 +117,31 @@ export function McpConsoleView({ files }: McpConsoleViewProps) {
       }
 
       const rpcPayload = {
-        jsonrpc: '2.0',
+        jsonrpc: '2.0' as const,
         id: Date.now(),
         method,
         params,
       };
 
-      const started = performance.now();
-      const res = await fetch('/mcp', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-        },
-        body: JSON.stringify(rpcPayload),
-      });
-      const latencyMs = Math.round((performance.now() - started) * 10) / 10;
-      const body = await res.json();
+      const res = await workspaceService.sendMcpJsonRpc(rpcPayload, customMcpUrl);
 
       const imageBlocks: Array<{ mimeType: string; data: string }> = [];
-      const contentArr = body?.result?.content;
+      const contentArr = (res.body?.result as { content?: unknown[] } | undefined)?.content;
       if (Array.isArray(contentArr)) {
         for (const blk of contentArr) {
-          if (blk?.type === 'image' && typeof blk.data === 'string' && typeof blk.mimeType === 'string') {
-            imageBlocks.push({ mimeType: blk.mimeType, data: blk.data });
+          const b = blk as { type?: string; data?: string; mimeType?: string };
+          if (b?.type === 'image' && typeof b.data === 'string' && typeof b.mimeType === 'string') {
+            imageBlocks.push({ mimeType: b.mimeType, data: b.data });
           }
         }
       }
 
       setResult({
-        httpStatus: res.status,
-        latencyMs,
+        httpStatus: res.httpStatus,
+        latencyMs: res.latencyMs,
+        transport: res.transport,
         requestPayload: rpcPayload,
-        responseBody: body,
+        responseBody: res.body,
         imageBlocks,
       });
     } catch (err) {
@@ -163,9 +159,20 @@ export function McpConsoleView({ files }: McpConsoleViewProps) {
             Model Context Protocol (MCP) Live Console
           </h1>
           <p className="mt-1.5 text-sm text-slate-400 max-w-3xl">
-            Send live JSON-RPC 2.0 requests directly to this server&apos;s{' '}
-            <span className="font-mono text-cyan-300">POST /mcp</span> Streamable HTTP endpoint or copy the
-            configuration to connect Gemini CLI, Cursor, or any external MCP host.
+            {runtimeMode === 'server' ? (
+              <>
+                Send live JSON-RPC 2.0 requests directly to this server&apos;s{' '}
+                <span className="font-mono text-cyan-300">POST /mcp</span> Streamable HTTP endpoint or copy the
+                configuration to connect Gemini CLI, Cursor, or any external MCP host.
+              </>
+            ) : (
+              <>
+                Running statically on GitHub Pages with the built-in{' '}
+                <span className="font-mono text-cyan-300">In-Browser MCP JSON-RPC Engine</span>. Test all 6 tools,
+                resources, and prompts directly in the browser, or enter a remote{' '}
+                <span className="font-mono text-slate-200">/mcp</span> URL below.
+              </>
+            )}
           </p>
         </div>
 
@@ -175,6 +182,23 @@ export function McpConsoleView({ files }: McpConsoleViewProps) {
           <div className="lg:col-span-5 border border-slate-800 bg-[#0D121B] rounded-md p-5 flex flex-col justify-between space-y-5">
             <div className="space-y-4">
               <div className="text-xs font-medium text-slate-300">JSON-RPC Request Builder</div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs text-slate-400">
+                  Target MCP Endpoint (optional override)
+                </label>
+                <input
+                  type="url"
+                  value={customMcpUrl}
+                  onChange={(e) => setCustomMcpUrl(e.target.value)}
+                  placeholder={
+                    runtimeMode === 'server'
+                      ? 'Default: /mcp (local Express server)'
+                      : 'Default: In-Browser MCP Engine (or http://localhost:3000/mcp)'
+                  }
+                  className="w-full bg-[#070A10] border border-slate-700 rounded px-3 py-2 text-xs font-mono text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                />
+              </div>
 
               <div className="space-y-1.5">
                 <label className="block text-xs text-slate-400">MCP Method</label>
@@ -274,7 +298,7 @@ export function McpConsoleView({ files }: McpConsoleViewProps) {
               <span className="text-xs font-medium text-slate-300">JSON-RPC 2.0 Response</span>
               {result && (
                 <span className="text-xs font-mono tabular-nums text-slate-400">
-                  HTTP {result.httpStatus} · {result.latencyMs} ms
+                  {result.transport} · HTTP {result.httpStatus} · {result.latencyMs} ms
                 </span>
               )}
             </div>
