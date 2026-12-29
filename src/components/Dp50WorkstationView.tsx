@@ -617,7 +617,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
       </aside>
 
       {/* CENTER: Authentic Mindray DP-50 Monitor + Machine/Manual Calipers + Cine Transport */}
-      <section className="flex min-w-0 flex-1 flex-col bg-[#07090E]">
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#07090E]">
         {/* Single-row clinical instrument bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#0D121B] px-3.5 py-2">
           <div className="flex items-center gap-1.5">
@@ -752,12 +752,18 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
           </div>
         </div>
 
-        {/* Ultrasound Monitor Stage */}
+        {/* Ultrasound Monitor Stage — strictly fits both width and viewport height so bottom distance tables never clip */}
         <div
           ref={monitorRef}
-          className="relative flex flex-1 flex-col items-center justify-center overflow-hidden p-3"
+          className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto p-2.5"
         >
-          <div className="relative flex w-full max-w-[780px] flex-col overflow-hidden rounded border border-slate-800 bg-black shadow-2xl">
+          <div
+            className={`relative flex flex-col overflow-hidden rounded border border-slate-800 bg-black shadow-2xl ${
+              viewMode === 'dsc' && scanMode === 'BM' && activeAsset?.hasRawBeamData
+                ? 'w-[min(100%,780px,calc((100vh-21rem)*4/3))]'
+                : 'w-[min(100%,780px,calc((100vh-11.25rem)*4/3))]'
+            }`}
+          >
             <div className="relative aspect-[4/3] w-full bg-black select-none">
               {viewMode === 'dsc' && activeAsset?.hasRawBeamData ? (
                 <canvas
@@ -1029,13 +1035,13 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
 
               {/* Authentic Mindray Bottom-Right Saved Machine Measurement Box (on Live DSP) */}
               {projectedMachineCalipers.length > 0 && (
-                <div className="pointer-events-none absolute right-14 bottom-2.5 overflow-hidden rounded border border-slate-600/80 bg-black/90 font-mono text-[11px] tabular-nums">
-                  <div className="bg-sky-700/80 px-2.5 py-0.5 text-[10px] font-semibold text-white">
-                    DP-50 Saved Meas
+                <div className="pointer-events-auto absolute right-14 bottom-2 max-h-[45%] overflow-y-auto rounded border border-slate-600/80 bg-black/90 font-mono text-[10px] leading-tight tabular-nums">
+                  <div className="sticky top-0 bg-sky-700/90 px-2 py-0.5 text-[10px] font-semibold text-white">
+                    DP-50 Saved Meas ({projectedMachineCalipers.length})
                   </div>
-                  <div className="divide-y divide-slate-800 px-2.5 py-1 text-slate-100">
+                  <div className="divide-y divide-slate-800 px-2 py-0.5 text-slate-100">
                     {projectedMachineCalipers.map((mc) => (
-                      <div key={mc.channel} className="flex items-center justify-between gap-4 py-0.5">
+                      <div key={mc.channel} className="flex items-center justify-between gap-3 py-0.5">
                         <span className="text-slate-400">
                           {mc.channel} {mc.label}
                         </span>
@@ -1205,6 +1211,66 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-4">
+          {/* Complete Saved Machine & User Distance Table (always unclipped and scrollable) */}
+          {((activeAsset?.machineMeasurements.length ?? 0) > 0 || calipers.length > 0) && (
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-[11px] font-semibold tracking-wider text-amber-300 uppercase">
+                  Distance Table
+                </span>
+                <span className="font-mono text-[10px] tabular-nums text-slate-400">
+                  {(activeAsset?.machineMeasurements.length ?? 0) + calipers.length} items
+                </span>
+              </div>
+              <div className="overflow-hidden rounded border border-slate-800 bg-[#07090E] font-mono text-[11px] tabular-nums">
+                <table className="w-full border-collapse text-left">
+                  <thead className="border-b border-slate-800 bg-[#0A0F17] text-[10px] text-slate-400">
+                    <tr>
+                      <th className="px-2.5 py-1 font-medium">#</th>
+                      <th className="px-2 py-1 font-medium">Type</th>
+                      <th className="px-2.5 py-1 text-right font-medium">Value</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {activeAsset?.machineMeasurements.map((mc) => (
+                      <tr key={`tbl-mc-${mc.channel}`}>
+                        <td className="px-2.5 py-1 text-slate-400">{mc.channel}</td>
+                        <td className="px-2 py-1 text-slate-200">{mc.label}</td>
+                        <td className="px-2.5 py-1 text-right font-semibold text-amber-300">
+                          {mc.displayValue}
+                        </td>
+                      </tr>
+                    ))}
+                    {calipers.map((m, idx) => (
+                      <tr key={`tbl-u-${m.id}`}>
+                        <td className="px-2.5 py-1 text-cyan-400">U{idx + 1}</td>
+                        <td className="px-2 py-1 text-slate-200">
+                          {m.kind === 'distance' ? 'Dist' : 'Area'}
+                        </td>
+                        <td className="px-2.5 py-1 text-right font-semibold text-cyan-300">
+                          {computeMeasurementText(m)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {activeAsset && activeAsset.machineMeasurements.length > 1 && (
+                  <div className="flex items-center justify-between border-t border-slate-800 bg-[#0A0F17] px-2.5 py-1 text-[10px] text-slate-400">
+                    <span>Mean (DP-50 Saved)</span>
+                    <span className="font-semibold text-slate-200">
+                      {(
+                        activeAsset.machineMeasurements.reduce((s, m) => s + m.valueMm, 0) /
+                        activeAsset.machineMeasurements.length /
+                        10
+                      ).toFixed(2)}{' '}
+                      cm
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* 8-Band TGC Physical Slide Potentiometer Bank */}
           <div>
             <div className="mb-2 flex items-center justify-between">

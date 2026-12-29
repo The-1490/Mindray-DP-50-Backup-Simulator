@@ -361,6 +361,53 @@ export const Dp50IStationView: React.FC<Dp50IStationViewProps> = ({
               ))}
             </div>
 
+            {/* Saved Machine Distance Measurements (app.xml + app.dat) */}
+            {patientAssets.some((a) => a.machineMeasurements.length > 0) && (
+              <div className="rounded border border-slate-800 bg-[#0D121B] p-4 space-y-3">
+                <h4 className="text-xs font-semibold tracking-wider text-amber-300 uppercase">
+                  Saved Machine Distance Measurements (app.dat)
+                </h4>
+                <div className="overflow-x-auto rounded border border-slate-800">
+                  <table className="w-full border-collapse text-left font-mono text-xs tabular-nums">
+                    <thead className="border-b border-slate-800 bg-[#07090E] text-[11px] text-slate-400">
+                      <tr>
+                        <th className="px-3 py-2 font-medium">Exam Asset</th>
+                        <th className="px-2.5 py-2 font-medium">Probe</th>
+                        <th className="px-2.5 py-2 font-medium">Measurements</th>
+                        <th className="px-3 py-2 text-right font-medium">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {patientAssets
+                        .filter((a) => a.machineMeasurements.length > 0)
+                        .map((a) => (
+                          <tr key={`meas-${a.assetId}`} className="hover:bg-[#101826]">
+                            <td className="px-3 py-2 text-slate-200">{a.assetId}</td>
+                            <td className="px-2.5 py-2 text-cyan-300">
+                              {a.vm?.probeName ?? 'DP-50'}
+                            </td>
+                            <td className="px-2.5 py-2 text-amber-300">
+                              {a.machineMeasurements
+                                .map((m) => `${m.channel} ${m.label}: ${m.displayValue}`)
+                                .join('  ·  ')}
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              <button
+                                type="button"
+                                onClick={() => onOpenAssetInWorkstation(a.assetId)}
+                                className="text-cyan-400 hover:underline"
+                              >
+                                View
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
             {/* Recorded HistMeasTable Clinical Measurements */}
             {patientMeasurements.length > 0 && (
               <div className="rounded border border-slate-800 bg-[#0D121B] p-4">
