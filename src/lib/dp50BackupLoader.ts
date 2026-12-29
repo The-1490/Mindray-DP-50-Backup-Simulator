@@ -1,4 +1,5 @@
 import {
+  parseAppMeasurements,
   parseAppXml,
   parseBackEndSystemTxt,
   parseBasicInfoPid,
@@ -10,6 +11,7 @@ import {
   type Dp50FrameIndexEntry,
   type Dp50MeasurementRecord,
   type Dp50PatientRecord,
+  type Dp50PrivateExamFile,
 } from './dp50Parsers';
 
 export interface Dp50BackupArchive {
@@ -39,6 +41,7 @@ const ASSET_MARKER_FILES = new Set([
   'backendsystem.txt',
   'dcmregionpara.txt',
   'app.xml',
+  'app.dat',
   'bc_cinepartition0.bin',
   'virtualmachine.bin',
   'thumbnail.bmp',
@@ -70,7 +73,10 @@ function matchPatientForPath(
     if (!pp) continue;
     if (norm.includes(pp)) return p;
     const leaf = getFileName(pp);
-    if (leaf && norm.includes(`/${leaf}/`) || norm.startsWith(`${leaf}/`) || norm.endsWith(`/${leaf}`)) {
+    if (
+      leaf &&
+      (norm.includes(`/${leaf}/`) || norm.startsWith(`${leaf}/`) || norm.endsWith(`/${leaf}`))
+    ) {
       return p;
     }
   }
@@ -87,9 +93,11 @@ function inferFrameLayout(
     return { frameCount: 0, getRange: () => null };
   }
 
-  // Filter table entries that actually fit inside the available BC_CinePartition0.bin bytes
   const validEntries = frameTable.filter(
-    (e) => e.byteOffset >= 0 && e.frameSizeBytes > 128 && e.byteOffset + e.frameSizeBytes <= rawBeamSizeBytes,
+    (e) =>
+      e.byteOffset >= 0 &&
+      e.frameSizeBytes > 128 &&
+      e.byteOffset + e.frameSizeBytes <= rawBeamSizeBytes,
   );
   if (validEntries.length > 0) {
     return {
@@ -102,7 +110,6 @@ function inferFrameLayout(
     };
   }
 
-  // Fallback: compute fixed frame stride from VM parameters or standard DP-50 strides
   const candidateStrides = [
     128 + vmLineNum * vmSampleNum,
     128 + 160 * 956, // 75L38EA Linear (153,088 B)
@@ -137,6 +144,8 @@ function inferFrameLayout(
 
 /**
  * Core unified Mindray DP-50 backup parser shared by Browser (GitHub Pages / local folders) and Node.js server.
+ * Supports BASICINFO.PID, multi-series PRIVATE.PID, app.xml + app.dat saved calipers,
+ * multi-frame CIN loops (BC_CinePartition0.bin), FRM still frames, and standalone series .BMP/.PNG captures.
  */
 export async function buildDp50ArchiveFromEntries(
   entries: Dp50VirtualFileEntry[],
@@ -150,6 +159,7 @@ export async function buildDp50ArchiveFromEntries(
   let machineType = 'DP50Vet';
   let patients: Dp50PatientRecord[] = [];
   const measurementsByPatient: Record<number, Dp50MeasurementRecord[]> = {};
+  const examFileMetaByAssetId = new Map<string, Dp50PrivateExamFile>();
 
   // 1. Parse BASICINFO.PID if present
   const basicEntry = entries.find((e) => getFileName(e.relativePath).toLowerCase() === 'basicinfo.pid');
@@ -164,7 +174,7 @@ export async function buildDp50ArchiveFromEntries(
     }
   }
 
-  // 2. Parse all PRIVATE.PID files and attach ExamFiles + HistMeasTable to matching patients
+  // 2. Parse all PRIVATE.PID files and attach ExamFiles to exact matching seriesIndex + HistMeasTable
   const privateEntries = entries.filter(
     (e) => getFileName(e.relativePath).toLowerCase() === 'private.pid',
   );
@@ -172,15 +182,27 @@ export async function buildDp50ArchiveFromEntries(
     try {
       const bytes = await priv.readBytes();
       const parsed = parsePrivatePid(bytes);
+      for (const ef of parsed.examFiles) {
+        if (ef.assetId) examFileMetaByAssetId.set(ef.assetId, ef);
+      }
       const patient = matchPatientForPath(priv.relativePath, patients);
       if (patient) {
         if (parsed.measurements.length > 0) {
           measurementsByPatient[patient.patientIndex] = parsed.measurements;
         }
-        // Attach examFiles to the patient's series (or first series if single series)
         const allSeries = patient.studies.flatMap((s) => s.series);
-        if (allSeries.length > 0) {
+        if (allSeries.length === 1) {
           allSeries[0].examFiles = parsed.examFiles;
+        } else if (allSeries.length > 1) {
+          const bySeriesIdx = new Map<number, Dp50PrivateExamFile[]>();
+          for (const ef of parsed.examFiles) {
+            const arr = bySeriesIdx.get(ef.seriesIndex) ?? [];
+            arr.push(ef);
+            bySeriesIdx.set(ef.seriesIndex, arr);
+          }
+          for (const ser of allSeries) {
+            ser.examFiles = bySeriesIdx.get(ser.seriesIndex) ?? [];
+          }
         }
       }
     } catch {
@@ -188,42 +210,56 @@ export async function buildDp50ArchiveFromEntries(
     }
   }
 
-  // 3. Group asset directories containing DP-50 asset marker files
+  // 3. Group asset directories containing DP-50 marker files AND collect standalone series BMP/PNG/JPG captures
   const assetDirs = new Map<string, Map<string, Dp50VirtualFileEntry>>();
+  const standaloneImages: Dp50VirtualFileEntry[] = [];
+
   for (const entry of entries) {
-    const fileNameLower = getFileName(entry.relativePath).toLowerCase();
-    if (!ASSET_MARKER_FILES.has(fileNameLower)) continue;
-    const dir = getDirName(entry.relativePath) || 'ROOT_ASSET';
-    let fileMap = assetDirs.get(dir);
-    if (!fileMap) {
-      fileMap = new Map<string, Dp50VirtualFileEntry>();
-      assetDirs.set(dir, fileMap);
+    const fileName = getFileName(entry.relativePath);
+    const fileNameLower = fileName.toLowerCase();
+    if (ASSET_MARKER_FILES.has(fileNameLower)) {
+      const dir = getDirName(entry.relativePath) || 'ROOT_ASSET';
+      let fileMap = assetDirs.get(dir);
+      if (!fileMap) {
+        fileMap = new Map<string, Dp50VirtualFileEntry>();
+        assetDirs.set(dir, fileMap);
+      }
+      fileMap.set(fileNameLower, entry);
+    } else if (
+      /\.(bmp|png|jpg|jpeg)$/i.test(fileName) &&
+      !fileNameLower.startsWith('thumbnail.')
+    ) {
+      standaloneImages.push(entry);
     }
-    fileMap.set(fileNameLower, entry);
   }
 
-  // 4. Parse every discovered asset bundle
-  const assets: Dp50AssetBundle[] = [];
-  for (const [dirPath, fileMap] of assetDirs.entries()) {
+  // 4. Parse every discovered asset bundle concurrently in batches for fast HTTP/2 startup
+  const parseAssetDir = async (
+    dirPath: string,
+    fileMap: Map<string, Dp50VirtualFileEntry>,
+  ): Promise<Dp50AssetBundle> => {
     const assetId = getFileName(dirPath) || 'DP50_ASSET';
     const parentDir = getDirName(dirPath);
     const seriesPath = getFileName(parentDir);
     const matchedPatient = matchPatientForPath(dirPath, patients);
+    const indexedMeta = examFileMetaByAssetId.get(assetId);
 
     const vmEntry = fileMap.get('virtualmachine.txt');
     const beEntry = fileMap.get('backendsystem.txt');
     const dcmEntry = fileMap.get('dcmregionpara.txt');
     const xmlEntry = fileMap.get('app.xml');
+    const datEntry = fileMap.get('app.dat');
     const vmBinEntry = fileMap.get('virtualmachine.bin');
     const bcEntry = fileMap.get('bc_cinepartition0.bin');
     const thumbEntry =
       fileMap.get('thumbnail.png') ?? fileMap.get('thumbnail.bmp') ?? fileMap.get('thumbnail.jpg');
 
-    const [vmText, beText, dcmText, xmlText, vmBinBytes] = await Promise.all([
+    const [vmText, beText, dcmText, xmlText, datBytes, vmBinBytes] = await Promise.all([
       vmEntry ? vmEntry.readText().catch(() => null) : Promise.resolve(null),
       beEntry ? beEntry.readText().catch(() => null) : Promise.resolve(null),
       dcmEntry ? dcmEntry.readText().catch(() => null) : Promise.resolve(null),
       xmlEntry ? xmlEntry.readText().catch(() => null) : Promise.resolve(null),
+      datEntry ? datEntry.readBytes().catch(() => null) : Promise.resolve(null),
       vmBinEntry ? vmBinEntry.readBytes().catch(() => null) : Promise.resolve(null),
     ]);
 
@@ -231,6 +267,7 @@ export async function buildDp50ArchiveFromEntries(
     const backend = beText ? parseBackEndSystemTxt(beText) : null;
     const dcmRegion = dcmText ? parseDcmRegionParaTxt(dcmText) : null;
     const appXml = xmlText ? parseAppXml(xmlText) : null;
+    const machineMeasurements = xmlText ? parseAppMeasurements(xmlText, datBytes) : [];
     const frameTable = vmBinBytes ? parseVirtualMachineBin(vmBinBytes) : [];
 
     const rawBeamSizeBytes = bcEntry?.size ?? 0;
@@ -242,11 +279,23 @@ export async function buildDp50ArchiveFromEntries(
       vm?.uploadPointNum ?? 956,
     );
 
+    const declaredFrameCount = Math.max(
+      layout.frameCount,
+      frameTable.length,
+      vm?.frameCountDeclared ?? 1,
+    );
+
     const assetType: 'FRM' | 'CIN' =
-      backend?.cineType === 'CIN' || layout.frameCount > 5 || frameTable.length > 5 ? 'CIN' : 'FRM';
+      indexedMeta?.imgType === 'CIN' ||
+      backend?.cineType === 'CIN' ||
+      layout.frameCount > 3 ||
+      declaredFrameCount > 5
+        ? 'CIN'
+        : 'FRM';
 
     const captureDateDisplay =
       appXml?.captureDateDisplay ??
+      indexedMeta?.savedDateDisplay ??
       matchedPatient?.studies[0]?.studyDateDisplay ??
       'Unknown Date';
 
@@ -261,7 +310,7 @@ export async function buildDp50ArchiveFromEntries(
           }
         : undefined;
 
-    assets.push({
+    return {
       assetId,
       patientIndex: matchedPatient?.patientIndex ?? null,
       patientPath: matchedPatient?.patientPath ?? getDirName(parentDir),
@@ -272,13 +321,62 @@ export async function buildDp50ArchiveFromEntries(
       backend,
       dcmRegion,
       appXml,
+      machineMeasurements,
       frameTable,
-      frameCount: hasRawBeamData ? layout.frameCount : Math.max(1, frameTable.length),
+      frameCount: hasRawBeamData ? layout.frameCount : 0,
+      declaredFrameCount,
       hasRawBeamData,
       rawBeamSizeBytes,
       hasThumbnail: Boolean(thumbEntry),
       thumbnailUrl,
       loadRawFrameBytes,
+    };
+  };
+
+  const assets: Dp50AssetBundle[] = [];
+  const dirPairs = Array.from(assetDirs.entries());
+  const BATCH_SIZE = 12;
+  for (let i = 0; i < dirPairs.length; i += BATCH_SIZE) {
+    const batch = dirPairs.slice(i, i + BATCH_SIZE);
+    const parsedBatch = await Promise.all(batch.map(([d, fm]) => parseAssetDir(d, fm)));
+    assets.push(...parsedBatch);
+  }
+
+  // 5. Register standalone series .BMP/.PNG captures (e.g., Milo's 202612191117400005ABD.BMP)
+  const existingAssetIds = new Set(assets.map((a) => a.assetId));
+  for (const imgEntry of standaloneImages) {
+    const fname = getFileName(imgEntry.relativePath);
+    const assetId = fname.replace(/\.[^.]+$/, '');
+    if (existingAssetIds.has(assetId)) continue;
+    existingAssetIds.add(assetId);
+
+    const parentDir = getDirName(imgEntry.relativePath);
+    const seriesPath = getFileName(parentDir);
+    const matchedPatient = matchPatientForPath(imgEntry.relativePath, patients);
+    const indexedMeta = examFileMetaByAssetId.get(assetId);
+
+    assets.push({
+      assetId,
+      patientIndex: matchedPatient?.patientIndex ?? null,
+      patientPath: matchedPatient?.patientPath ?? getDirName(parentDir),
+      seriesPath,
+      assetType: 'BMP',
+      captureDateDisplay:
+        indexedMeta?.savedDateDisplay ??
+        matchedPatient?.studies[0]?.studyDateDisplay ??
+        'Screen Capture',
+      vm: null,
+      backend: null,
+      dcmRegion: null,
+      appXml: null,
+      machineMeasurements: [],
+      frameTable: [],
+      frameCount: 0,
+      declaredFrameCount: 1,
+      hasRawBeamData: false,
+      rawBeamSizeBytes: 0,
+      hasThumbnail: true,
+      thumbnailUrl: imgEntry.getThumbnailUrl ? imgEntry.getThumbnailUrl() : null,
     });
   }
 
@@ -330,11 +428,18 @@ export async function buildDp50ArchiveFromEntries(
     for (const a of assets) a.patientIndex = 1;
   }
 
-  // Sort assets: raw beamformer assets first (so Live DSC Simulation opens immediately), then newest first
+  // Sort assets: prioritize playable multi-frame CIN & measured FRM first, then raw FRM, then preview CIN / BMP
   assets.sort((a, b) => {
-    if (a.hasRawBeamData !== b.hasRawBeamData) return a.hasRawBeamData ? -1 : 1;
-    // Prefer convex + linear showcase order by assetId descending
-    return b.assetId.localeCompare(a.assetId);
+    const score = (x: Dp50AssetBundle) => {
+      if (x.assetType === 'CIN' && x.hasRawBeamData && x.frameCount > 1) return 4;
+      if (x.hasRawBeamData && x.machineMeasurements.length > 0) return 3;
+      if (x.hasRawBeamData) return 2;
+      if (x.assetType === 'BMP') return 1;
+      return 0;
+    };
+    const diff = score(b) - score(a);
+    if (diff !== 0) return diff;
+    return a.assetId.localeCompare(b.assetId);
   });
 
   return {
@@ -356,6 +461,7 @@ interface BundledSampleManifest {
 
 /**
  * Load the bundled real Mindray DP-50 Vet backup dataset from ./dp50-sample/ (works on static GitHub Pages & localhost).
+ * Uses lazy per-asset fetching for BC_CinePartition0.bin so startup stays fast even with 83 real assets!
  */
 export async function loadBundledDp50Sample(): Promise<Dp50BackupArchive> {
   const res = await fetch('./dp50-sample/manifest.json');
@@ -399,7 +505,7 @@ export async function loadBundledDp50Sample(): Promise<Dp50BackupArchive> {
 
   return buildDp50ArchiveFromEntries(
     entries,
-    'Mindray DP-50 Vet Sample Backup (Real Clinic Data)',
+    'Mindray DP-50 Vet Full Clinic Sample (4 Patients · 83 Captures)',
     'bundled-sample',
   );
 }
@@ -417,7 +523,8 @@ export async function loadDp50BackupFromFileList(
   }
 
   const objectUrls: string[] = [];
-  const firstRel = (files[0] as File & { webkitRelativePath?: string }).webkitRelativePath || files[0].name;
+  const firstRel =
+    (files[0] as File & { webkitRelativePath?: string }).webkitRelativePath || files[0].name;
   const rootFolderName = firstRel.includes('/') ? firstRel.split('/')[0] : 'Local DP-50 Backup';
 
   const entries: Dp50VirtualFileEntry[] = files.map((file) => {
@@ -425,10 +532,11 @@ export async function loadDp50BackupFromFileList(
       (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
     const relativePath = normalizePath(rawPath);
     const lower = relativePath.toLowerCase();
-    const isThumb =
-      lower.endsWith('thumbnail.bmp') ||
-      lower.endsWith('thumbnail.png') ||
-      lower.endsWith('thumbnail.jpg');
+    const isImage =
+      lower.endsWith('.bmp') ||
+      lower.endsWith('.png') ||
+      lower.endsWith('.jpg') ||
+      lower.endsWith('.jpeg');
 
     let createdUrl: string | null = null;
     return {
@@ -441,7 +549,7 @@ export async function loadDp50BackupFromFileList(
         return new Uint8Array(await slice.arrayBuffer());
       },
       getThumbnailUrl: () => {
-        if (!isThumb) return null;
+        if (!isImage) return null;
         if (!createdUrl) {
           createdUrl = URL.createObjectURL(file);
           objectUrls.push(createdUrl);

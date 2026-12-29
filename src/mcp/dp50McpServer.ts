@@ -99,7 +99,9 @@ export function createDp50McpServer(store: Dp50ServerStore = defaultDp50Store): 
           probeType: a.vm?.probeType ?? null,
           examMode: a.backend?.examModeCaption ?? null,
           frameCount: a.frameCount,
+          declaredFrameCount: a.declaredFrameCount,
           hasRawBeamData: a.hasRawBeamData,
+          machineMeasurementCount: a.machineMeasurements.length,
         })),
       };
 
@@ -151,7 +153,9 @@ export function createDp50McpServer(store: Dp50ServerStore = defaultDp50Store): 
                   : null,
                 virtualMachine: asset.vm,
                 appXml: asset.appXml,
+                machineMeasurements: asset.machineMeasurements,
                 frameCount: asset.frameCount,
+                declaredFrameCount: asset.declaredFrameCount,
                 hasRawBeamData: asset.hasRawBeamData,
                 rawBeamSizeBytes: asset.rawBeamSizeBytes,
                 frameTablePreview: asset.frameTable.slice(0, 8),
@@ -320,6 +324,8 @@ export function createDp50McpServer(store: Dp50ServerStore = defaultDp50Store): 
                 examFilesInPrivatePids: totalExamFilesIndexed,
                 assetBundlesLoaded: archive.assets.length,
                 rawBeamformerBundles: rawBeamAssets.length,
+                playableCineloops: rawBeamAssets.filter((a) => a.assetType === 'CIN' && a.frameCount > 1).length,
+                measuredAssetsWithAppDat: archive.assets.filter((a) => a.machineMeasurements.length > 0).length,
                 probeDistribution: { linear: linearCount, convex: convexCount },
                 totalDecodableFrames: rawBeamAssets.reduce((acc, a) => acc + a.frameCount, 0),
               },

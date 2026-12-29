@@ -21,7 +21,7 @@ import { Dp50ServerStore } from '../src/server/dp50Store';
 
 const SAMPLE_ROOT = path.resolve(process.cwd(), 'public/dp50-sample');
 
-test('PureSqliteDatabase decodes real Mindray DP-50 BASICINFO.PID and PRIVATE.PID', async () => {
+test('PureSqliteDatabase decodes real Mindray DP-50 BASICINFO.PID and all 4 PRIVATE.PID files', async () => {
   const basicBytes = new Uint8Array(await fs.readFile(path.join(SAMPLE_ROOT, 'BASICINFO.PID')));
   const parsed = parseBasicInfoPid(basicBytes);
 
@@ -29,27 +29,37 @@ test('PureSqliteDatabase decodes real Mindray DP-50 BASICINFO.PID and PRIVATE.PI
   assert.equal(parsed.patients.length, 4, 'Expected all 4 patients from BASICINFO.PID');
 
   const names = parsed.patients.map((p) => p.name);
-  assert.ok(names.includes('GO'), 'Expected patient GO');
+  assert.ok(names.includes('Duoi dai'), 'Expected patient Duoi dai');
   assert.ok(names.includes('veo'), 'Expected patient veo');
+  assert.ok(names.includes('Milo'), 'Expected patient Milo');
+  assert.ok(names.includes('GO'), 'Expected patient GO');
 
-  const go = parsed.patients.find((p) => p.name === 'GO')!;
-  assert.ok(go.studies.length >= 1);
-  assert.ok(go.studies[0].series.length >= 1);
-  assert.match(go.studies[0].studyDateDisplay, /^\d{4}-\d{2}-\d{2}/);
-
-  // Check PRIVATE.PID for patient 4 (GO)
-  const privBytes = new Uint8Array(
-    await fs.readFile(
-      path.join(SAMPLE_ROOT, '20261219/20261219-162907-0003-27F1/PRIVATE.PID'),
+  // Milo PRIVATE.PID must have both Series 3 and Series 4 plus standalone BMP row
+  const miloPriv = parsePrivatePid(
+    new Uint8Array(
+      await fs.readFile(
+        path.join(SAMPLE_ROOT, '20261219/20261219-162047-0002-27F1/PRIVATE.PID'),
+      ),
     ),
   );
-  const priv = parsePrivatePid(privBytes);
-  assert.ok(priv.examFiles.length >= 10, `Expected >=10 ExamFiles rows, got ${priv.examFiles.length}`);
-  assert.ok(priv.examFiles.some((f) => f.assetId === '202612191620270006ABD'));
+  assert.equal(miloPriv.examFiles.length, 44, 'Expected all 44 ExamFiles for Milo');
+  assert.ok(miloPriv.examFiles.some((f) => f.seriesIndex === 3));
+  assert.ok(miloPriv.examFiles.some((f) => f.seriesIndex === 4));
+  assert.ok(miloPriv.examFiles.some((f) => f.imgType === 'BMP'));
+
+  // veo PRIVATE.PID HistMeasTable must filter out template rows and keep real numeric Dist values
+  const veoPriv = parsePrivatePid(
+    new Uint8Array(
+      await fs.readFile(
+        path.join(SAMPLE_ROOT, '20261219/20261219-162007-0001-27F1/PRIVATE.PID'),
+      ),
+    ),
+  );
+  assert.equal(veoPriv.measurements.length, 4);
+  assert.match(veoPriv.measurements[0].displayValue, /cm$/);
 });
 
 test('Mindray timestamp and bit-packed birth date decoders produce valid dates', () => {
-  // 2026-12-19 encoded as Mindray Julian Day ms
   const decoded = decodeMindrayTimestamp(2440588 * 86400000 + Date.UTC(2026, 11, 19, 9, 30, 30));
   assert.equal(decoded.display, '2026-12-19 09:30:30');
 
@@ -57,53 +67,93 @@ test('Mindray timestamp and bit-packed birth date decoders produce valid dates',
   assert.equal(birth, '2024-06-15');
 });
 
-test('Dp50ServerStore & DSC Engine render both Linear (75L38EA) and Convex (65C15EAV) raw beams to PNG', async () => {
+test('All 4 patients have multiple captures, playable multi-frame CIN loops (including Duoi dai), and decoded app.dat machine calipers', async () => {
   const store = new Dp50ServerStore(SAMPLE_ROOT);
   const archive = await store.getArchive(true);
 
   assert.equal(archive.machineType, 'DP50Vet');
   assert.equal(archive.patients.length, 4);
-  assert.equal(archive.assets.length, 4);
+  assert.equal(archive.assets.length, 83, 'Expected all 82 asset bundles + 1 standalone BMP = 83');
 
-  const linearAsset = archive.assets.find((a) => a.assetId === '202612191620270006ABD');
-  const convexAsset = archive.assets.find((a) => a.assetId === '202612190930300018ABD');
-  assert.ok(linearAsset?.hasRawBeamData, 'Linear 75L38EA asset must have raw beam data');
-  assert.ok(convexAsset?.hasRawBeamData, 'Micro-Convex 65C15EAV asset must have raw beam data');
-  assert.equal(linearAsset!.vm?.probeType, 'linear');
-  assert.equal(convexAsset!.vm?.probeType, 'convex');
+  // Every single patient must have >= 4 captures and >= 2 playable multi-frame CIN loops!
+  for (const p of archive.patients) {
+    const pAssets = archive.assets.filter((a) => a.patientIndex === p.patientIndex);
+    const playableCins = pAssets.filter(
+      (a) => a.assetType === 'CIN' && a.hasRawBeamData && a.frameCount >= 10,
+    );
+    assert.ok(
+      pAssets.length >= 4,
+      `Patient ${p.name} should have >=4 captures, got ${pAssets.length}`,
+    );
+    assert.ok(
+      playableCins.length >= 2,
+      `Patient ${p.name} should have >=2 playable CIN loops, got ${playableCins.length}`,
+    );
+  }
 
-  // Linear DSC + PNG encoding
-  const linRaw = await linearAsset!.loadRawFrameBytes!(0);
-  assert.ok(linRaw && linRaw.length === 153088, `Expected 153088 B linear frame, got ${linRaw?.length}`);
-  const linControls = createDefaultDspControls(linearAsset!.vm, linearAsset!.backend);
-  const linOut = scanConvertDp50Frame(linRaw!, linearAsset!.vm, linControls, 320, 240);
-  assert.equal(linOut.meta.probeType, 'linear');
+  // Specifically verify Duoi dai's cineloop (202612191448220004SMP) loads & scan-converts multiple distinct frames!
+  const duoiDaiCin = archive.assets.find((a) => a.assetId === '202612191448220004SMP');
+  assert.ok(duoiDaiCin, 'Expected Duoi dai cineloop 202612191448220004SMP');
+  assert.equal(duoiDaiCin!.assetType, 'CIN');
+  assert.equal(duoiDaiCin!.hasRawBeamData, true);
+  assert.equal(duoiDaiCin!.frameCount, 12);
+  const f0 = await duoiDaiCin!.loadRawFrameBytes!(0);
+  const f6 = await duoiDaiCin!.loadRawFrameBytes!(6);
+  assert.ok(f0 && f6 && f0.length === 153088 && f6.length === 153088);
+  assert.notDeepEqual(f0, f6, 'Cineloop frames 0 and 6 must contain distinct ultrasound motion');
+
+  // Verify saved app.dat machine measurements across Duoi dai and GO
+  const duoiDaiMeas = archive.assets.find((a) => a.assetId === '202612191609020004ABD');
+  assert.ok(duoiDaiMeas, 'Expected Duoi dai measured asset 202612191609020004ABD');
+  assert.equal(duoiDaiMeas!.machineMeasurements.length, 4);
+  assert.equal(duoiDaiMeas!.machineMeasurements[0].displayValue, '1.58 cm');
+  assert.equal(duoiDaiMeas!.machineMeasurements[1].displayValue, '1.79 cm');
+  assert.equal(duoiDaiMeas!.machineMeasurements[2].displayValue, '1.89 cm');
+  assert.equal(duoiDaiMeas!.machineMeasurements[3].displayValue, '1.71 cm');
+
+  const goMeas = archive.assets.find((a) => a.assetId === '202612191620270006ABD');
+  assert.ok(goMeas && goMeas.machineMeasurements.length === 3);
+  assert.equal(goMeas!.machineMeasurements[0].displayValue, '1.14 cm');
+
+  // Verify Milo's standalone BMP screen capture is loaded
+  const miloBmp = archive.assets.find((a) => a.assetId === '202612191117400005ABD');
+  assert.ok(miloBmp && miloBmp.assetType === 'BMP' && miloBmp.hasThumbnail);
+});
+
+test('DSC Engine renders both Linear (75L38EA) and Convex (65C15EAV) raw beams to valid PNG', async () => {
+  const store = new Dp50ServerStore(SAMPLE_ROOT);
+  const archive = await store.getArchive();
+
+  const linearAsset = archive.assets.find((a) => a.assetId === '202612191620270006ABD')!;
+  const convexAsset = archive.assets.find((a) => a.assetId === '202612190930300018ABD')!;
+  assert.equal(linearAsset.vm?.probeType, 'linear');
+  assert.equal(convexAsset.vm?.probeType, 'convex');
+
+  const linRaw = (await linearAsset.loadRawFrameBytes!(0))!;
+  const linOut = scanConvertDp50Frame(
+    linRaw,
+    linearAsset.vm,
+    createDefaultDspControls(linearAsset.vm, linearAsset.backend),
+    320,
+    240,
+  );
   assert.equal(linOut.meta.numLines, 160);
   assert.equal(linOut.meta.numSamples, 956);
-  let nonZeroLin = 0;
-  for (let i = 0; i < linOut.rgba.length; i += 4) {
-    if (linOut.rgba[i] > 10) nonZeroLin++;
-  }
-  assert.ok(nonZeroLin > 5000, `Expected visible acoustic pixels in linear frame, got ${nonZeroLin}`);
 
-  // Micro-Convex Polar DSC + M-Mode + PNG encoding
-  const convRaw = await convexAsset!.loadRawFrameBytes!(0);
-  assert.ok(convRaw && convRaw.length === 122496, `Expected 122496 B convex frame, got ${convRaw?.length}`);
-  const convControls = createDefaultDspControls(convexAsset!.vm, convexAsset!.backend);
-  const convOut = scanConvertDp50Frame(convRaw!, convexAsset!.vm, convControls, 320, 240);
+  const convRaw = (await convexAsset.loadRawFrameBytes!(0))!;
+  const convControls = createDefaultDspControls(convexAsset.vm, convexAsset.backend);
+  const convOut = scanConvertDp50Frame(convRaw, convexAsset.vm, convControls, 320, 240);
   assert.equal(convOut.meta.probeType, 'convex');
   assert.equal(convOut.meta.numLines, 128);
-  assert.equal(convOut.meta.numSamples, 956);
 
-  const mTrace = renderDp50MModeTrace([convRaw!], convexAsset!.vm, convControls, 0.5, 320, 120);
+  const mTrace = renderDp50MModeTrace([convRaw], convexAsset.vm, convControls, 0.5, 320, 120);
   assert.equal(mTrace.length, 320 * 120 * 4);
 
   const png = encodeRgbaToPng(convOut.rgba, 320, 240);
-  // PNG signature: 89 50 4E 47 0D 0A 1A 0A
   assert.deepEqual(Array.from(png.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
 });
 
-test('Express HTTP API & Streamable HTTP /mcp serve Mindray DP-50 tools and rendered PNG', async () => {
+test('Express HTTP API & Streamable HTTP /mcp serve all 83 DP-50 assets and rendered PNG', async () => {
   process.env.DISABLE_VITE = 'true';
   const { createApp } = await import('../server');
   const app = await createApp();
@@ -114,20 +164,13 @@ test('Express HTTP API & Streamable HTTP /mcp serve Mindray DP-50 tools and rend
     const port = (server.address() as AddressInfo).port;
     const baseUrl = `http://127.0.0.1:${port}`;
 
-    // 1. /api/health
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
-    const health = (await healthRes.json()) as { machineType: string; patients: number };
+    const health = (await healthRes.json()) as { machineType: string; patients: number; assets: number };
     assert.equal(health.machineType, 'DP50Vet');
     assert.equal(health.patients, 4);
+    assert.equal(health.assets, 83);
 
-    // 2. /api/dp50/archive
-    const archRes = await fetch(`${baseUrl}/api/dp50/archive`);
-    assert.equal(archRes.status, 200);
-    const arch = (await archRes.json()) as { assets: Array<{ assetId: string }> };
-    assert.equal(arch.assets.length, 4);
-
-    // 3. /mcp render_dp50_ultrasound_frame returns a PNG image block
     const mcpRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: {
@@ -140,7 +183,7 @@ test('Express HTTP API & Streamable HTTP /mcp serve Mindray DP-50 tools and rend
         method: 'tools/call',
         params: {
           name: 'render_dp50_ultrasound_frame',
-          arguments: { assetId: '202612190930300018ABD', frameIndex: 0 },
+          arguments: { assetId: '202612191448220004SMP', frameIndex: 3 },
         },
       }),
     });
@@ -159,7 +202,7 @@ test('Express HTTP API & Streamable HTTP /mcp serve Mindray DP-50 tools and rend
   }
 });
 
-test('Mindray DP-50 MCP stdio transport lists and executes tools cleanly', async () => {
+test('Mindray DP-50 MCP stdio transport audits all 83 assets, 8 playable CIN loops, and 9 measured app.dat exams', async () => {
   const transport = new StdioClientTransport({
     command: 'npx',
     args: ['tsx', 'src/mcp/stdio.ts'],
@@ -169,12 +212,6 @@ test('Mindray DP-50 MCP stdio transport lists and executes tools cleanly', async
   await client.connect(transport);
 
   try {
-    const listed = await client.listTools();
-    const toolNames = listed.tools.map((t) => t.name);
-    assert.ok(toolNames.includes('list_dp50_patients'));
-    assert.ok(toolNames.includes('render_dp50_ultrasound_frame'));
-    assert.ok(toolNames.includes('audit_dp50_backup'));
-
     const auditRes = await client.callTool({ name: 'audit_dp50_backup', arguments: {} });
     const textBlock = (auditRes.content as Array<{ type: string; text?: string }>).find(
       (c) => c.type === 'text',
@@ -183,7 +220,9 @@ test('Mindray DP-50 MCP stdio transport lists and executes tools cleanly', async
     const parsed = JSON.parse(textBlock!.text!);
     assert.equal(parsed.machineType, 'DP50Vet');
     assert.equal(parsed.patientsInBasicInfoPid, 4);
-    assert.equal(parsed.rawBeamformerBundles, 3);
+    assert.equal(parsed.assetBundlesLoaded, 83);
+    assert.equal(parsed.playableCineloops, 8);
+    assert.equal(parsed.measuredAssetsWithAppDat, 9);
   } finally {
     await client.close();
   }

@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Circle,
+  Crosshair,
   Download,
   Eye,
   EyeOff,
@@ -27,7 +28,11 @@ import {
   type Dp50TintMode,
   type DscProjectionMeta,
 } from '../lib/dp50DscEngine';
-import type { Dp50AssetBundle, Dp50PatientRecord } from '../lib/dp50Parsers';
+import type {
+  Dp50AssetBundle,
+  Dp50MachineMeasurement,
+  Dp50PatientRecord,
+} from '../lib/dp50Parsers';
 
 interface Point2D {
   x: number;
@@ -42,6 +47,7 @@ interface CaliperMeasurement {
 }
 
 type ToolMode = 'pointer' | 'distance' | 'ellipse';
+type AssetKindFilter = 'all' | 'cin' | 'frm' | 'measured';
 
 interface Dp50WorkstationViewProps {
   archive: Dp50BackupArchive;
@@ -65,6 +71,52 @@ const TINT_OPTIONS: Array<{ id: Dp50TintMode; label: string }> = [
   { id: 'thermal', label: 'Thermal' },
 ];
 
+/**
+ * Project a saved Mindray DP-50 1024x768 machine caliper point (app.dat) onto our Live DSP 640x480 canvas
+ * using DcmRegionPara.txt (VirX, VirY, PhyDeltaX/Y) + active DSC projection metadata & flips.
+ */
+function projectMachinePointToCanvas(
+  rawX: number,
+  rawY: number,
+  asset: Dp50AssetBundle,
+  meta: DscProjectionMeta | null,
+  controls: Dp50DspControls,
+): Point2D {
+  const rect = asset.appXml?.imageRect ?? {
+    left: asset.dcmRegion?.x0 ?? 224,
+    top: asset.dcmRegion?.y0 ?? 69,
+    right: asset.dcmRegion?.x1 ?? 864,
+    bottom: asset.dcmRegion?.y1 ?? 551,
+  };
+  const roiX = rawX - rect.left;
+  const roiY = rawY - rect.top;
+
+  if (meta && asset.dcmRegion) {
+    const physXmm = (roiX - asset.dcmRegion.virX) * (asset.dcmRegion.phyDeltaXCmPerPx * 10);
+    const physYmm = (roiY - asset.dcmRegion.virY) * (asset.dcmRegion.phyDeltaYCmPerPx * 10);
+
+    const xSigned = controls.hFlip ? -physXmm : physXmm;
+    const ySigned = controls.vFlip ? meta.depthMm - physYmm : physYmm;
+
+    const centerX =
+      meta.probeType === 'convex' ? CANVAS_W * 0.5 : meta.scanOriginX + meta.scanWidthPx * 0.5;
+    const topOriginY = meta.scanOriginY;
+
+    return {
+      x: Math.max(4, Math.min(CANVAS_W - 4, centerX + xSigned / meta.mmPerPixelX)),
+      y: Math.max(4, Math.min(CANVAS_H - 4, topOriginY + ySigned / meta.mmPerPixelY)),
+    };
+  }
+
+  // Fallback linear normalization within imageRect
+  const normX = roiX / Math.max(1, rect.right - rect.left);
+  const normY = roiY / Math.max(1, rect.bottom - rect.top);
+  return {
+    x: Math.max(4, Math.min(CANVAS_W - 4, (controls.hFlip ? 1 - normX : normX) * CANVAS_W)),
+    y: Math.max(4, Math.min(CANVAS_H - 4, (controls.vFlip ? 1 - normY : normY) * CANVAS_H)),
+  };
+}
+
 export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
   archive,
   selectedAssetId,
@@ -74,14 +126,16 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
   onResetDspControls,
 }) => {
   const [patientFilter, setPatientFilter] = useState<string>('all');
+  const [kindFilter, setKindFilter] = useState<AssetKindFilter>('all');
   const [viewMode, setViewMode] = useState<'dsc' | 'screen'>('dsc');
   const [scanMode, setScanMode] = useState<'B' | 'BM'>('B');
   const [toolMode, setToolMode] = useState<ToolMode>('pointer');
   const [showHud, setShowHud] = useState(true);
+  const [showMachineCalipers, setShowMachineCalipers] = useState(true);
 
   const [frameIndex, setFrameIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [fps, setFps] = useState<number>(12);
+  const [fps, setFps] = useState<number>(10);
   const [mLineNorm, setMLineNorm] = useState<number>(0.5);
 
   const [rawFrameBytes, setRawFrameBytes] = useState<Uint8Array | null>(null);
@@ -90,7 +144,11 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
   const [projectionMeta, setProjectionMeta] = useState<DscProjectionMeta | null>(null);
 
   const [calipers, setCalipers] = useState<CaliperMeasurement[]>([]);
-  const [draftCaliper, setDraftCaliper] = useState<{ kind: 'distance' | 'ellipse'; p1: Point2D; p2: Point2D } | null>(null);
+  const [draftCaliper, setDraftCaliper] = useState<{
+    kind: 'distance' | 'ellipse';
+    p1: Point2D;
+    p2: Point2D;
+  } | null>(null);
   const [draggingMLine, setDraggingMLine] = useState(false);
 
   const bCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -113,21 +171,42 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
     return patientMap.get(activeAsset.patientIndex) ?? null;
   }, [activeAsset, archive.patients, patientMap]);
 
-  const filteredAssets = useMemo(() => {
+  const patientScopedAssets = useMemo(() => {
     if (patientFilter === 'all') return archive.assets;
     const idx = Number.parseInt(patientFilter, 10);
     return archive.assets.filter((a) => a.patientIndex === idx);
   }, [archive.assets, patientFilter]);
 
-  // Reset frame, calipers, and optimal view mode whenever the active asset changes
+  const filterCounts = useMemo(
+    () => ({
+      all: patientScopedAssets.length,
+      cin: patientScopedAssets.filter((a) => a.assetType === 'CIN').length,
+      frm: patientScopedAssets.filter((a) => a.assetType === 'FRM' || a.assetType === 'BMP').length,
+      measured: patientScopedAssets.filter((a) => a.machineMeasurements.length > 0).length,
+    }),
+    [patientScopedAssets],
+  );
+
+  const filteredAssets = useMemo(() => {
+    if (kindFilter === 'cin') return patientScopedAssets.filter((a) => a.assetType === 'CIN');
+    if (kindFilter === 'frm')
+      return patientScopedAssets.filter((a) => a.assetType === 'FRM' || a.assetType === 'BMP');
+    if (kindFilter === 'measured')
+      return patientScopedAssets.filter((a) => a.machineMeasurements.length > 0);
+    return patientScopedAssets;
+  }, [patientScopedAssets, kindFilter]);
+
+  // Reset frame, calipers, view mode, and auto-play playable multi-frame cineloops on asset switch
   useEffect(() => {
     setFrameIndex(0);
-    setIsPlaying(false);
     setCalipers([]);
     setDraftCaliper(null);
     setMModeFrames([]);
     if (activeAsset) {
       setViewMode(activeAsset.hasRawBeamData ? 'dsc' : 'screen');
+      setIsPlaying(activeAsset.assetType === 'CIN' && activeAsset.hasRawBeamData && activeAsset.frameCount > 1);
+    } else {
+      setIsPlaying(false);
     }
   }, [activeAsset?.assetId]);
 
@@ -185,10 +264,12 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
     };
   }, [scanMode, activeAsset]);
 
-  // Cine loop playback timer
+  // Cine loop playback timer (only when actual multi-frame raw beam data is available)
   useEffect(() => {
-    if (!isPlaying || !activeAsset || activeAsset.frameCount <= 1) return;
-    const delayMs = Math.max(20, Math.round(1000 / Math.max(1, fps)));
+    if (!isPlaying || !activeAsset || !activeAsset.hasRawBeamData || activeAsset.frameCount <= 1) {
+      return;
+    }
+    const delayMs = Math.max(25, Math.round(1000 / Math.max(1, fps)));
     const id = window.setInterval(() => {
       setFrameIndex((prev) => (prev + 1) % activeAsset.frameCount);
     }, delayMs);
@@ -217,7 +298,8 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
   // Render B+M Mode sweep canvas
   useEffect(() => {
     if (viewMode !== 'dsc' || scanMode !== 'BM' || !mCanvasRef.current) return;
-    const framesToUse = mModeFrames.length > 0 ? mModeFrames : rawFrameBytes ? [rawFrameBytes] : [];
+    const framesToUse =
+      mModeFrames.length > 0 ? mModeFrames : rawFrameBytes ? [rawFrameBytes] : [];
     if (framesToUse.length === 0) return;
 
     const canvas = mCanvasRef.current;
@@ -249,12 +331,21 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
     return `linear-gradient(to bottom, ${stops.join(', ')})`;
   }, [dspControls]);
 
-  // Compute physical millimeter scaling factor for calipers
+  // Project saved machine calipers (app.dat) onto current Live DSP canvas coordinates
+  const projectedMachineCalipers = useMemo(() => {
+    if (!activeAsset || viewMode !== 'dsc' || !showMachineCalipers) return [];
+    return activeAsset.machineMeasurements.map((m: Dp50MachineMeasurement) => ({
+      ...m,
+      p1: projectMachinePointToCanvas(m.startX, m.startY, activeAsset, projectionMeta, dspControls),
+      p2: projectMachinePointToCanvas(m.endX, m.endY, activeAsset, projectionMeta, dspControls),
+    }));
+  }, [activeAsset, viewMode, showMachineCalipers, projectionMeta, dspControls]);
+
+  // Compute physical millimeter scaling factor for user-drawn calipers
   const physicalScale = useMemo(() => {
     if (viewMode === 'dsc' && projectionMeta) {
       return { mmPerPxX: projectionMeta.mmPerPixelX, mmPerPxY: projectionMeta.mmPerPixelY };
     }
-    // Original DP-50 800x600 screen capture scaled into 640x480 logical viewport
     if (activeAsset?.dcmRegion) {
       const scaleFactor = 800 / CANVAS_W;
       return {
@@ -305,9 +396,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
   };
 
   const handleSvgMouseUp = () => {
-    if (draggingMLine) {
-      setDraggingMLine(false);
-    }
+    if (draggingMLine) setDraggingMLine(false);
     if (draftCaliper) {
       const distPx = Math.hypot(
         draftCaliper.p2.x - draftCaliper.p1.x,
@@ -316,14 +405,23 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
       if (distPx >= 4) {
         setCalipers((prev) => [
           ...prev,
-          { id: Date.now() + prev.length, kind: draftCaliper.kind, p1: draftCaliper.p1, p2: draftCaliper.p2 },
+          {
+            id: Date.now() + prev.length,
+            kind: draftCaliper.kind,
+            p1: draftCaliper.p1,
+            p2: draftCaliper.p2,
+          },
         ]);
       }
       setDraftCaliper(null);
     }
   };
 
-  const computeMeasurementText = (m: { kind: 'distance' | 'ellipse'; p1: Point2D; p2: Point2D }) => {
+  const computeMeasurementText = (m: {
+    kind: 'distance' | 'ellipse';
+    p1: Point2D;
+    p2: Point2D;
+  }) => {
     const dxMm = Math.abs(m.p2.x - m.p1.x) * physicalScale.mmPerPxX;
     const dyMm = Math.abs(m.p2.y - m.p1.y) * physicalScale.mmPerPxY;
     if (m.kind === 'distance') {
@@ -333,7 +431,8 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
     const rx = dxMm / 2;
     const ry = dyMm / 2;
     const areaCm2 = (Math.PI * rx * ry) / 100;
-    const circCm = (Math.PI * (3 * (rx + ry) - Math.sqrt((3 * rx + ry) * (rx + 3 * ry)))) / 10;
+    const circCm =
+      (Math.PI * (3 * (rx + ry) - Math.sqrt((3 * rx + ry) * (rx + 3 * ry)))) / 10;
     return `${areaCm2.toFixed(2)} cm² (C ${circCm.toFixed(2)} cm)`;
   };
 
@@ -372,11 +471,15 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
     [activeAsset?.vm, activeAsset?.backend],
   );
 
+  const canPlayCine = Boolean(
+    activeAsset && activeAsset.hasRawBeamData && activeAsset.frameCount > 1 && viewMode === 'dsc',
+  );
+
   return (
     <div className="flex h-[calc(100vh-3.5rem)] w-full overflow-hidden bg-[#07090E] text-slate-100">
-      {/* LEFT RAIL: Patient & Exam Asset Filmstrip */}
-      <aside className="flex w-64 shrink-0 flex-col border-r border-slate-800 bg-[#0D121B] xl:w-72">
-        <div className="border-b border-slate-800 px-3.5 py-3">
+      {/* LEFT RAIL: Patient & Exam Asset Filmstrip with CIN / FRM / Measured filters */}
+      <aside className="flex w-68 shrink-0 flex-col border-r border-slate-800 bg-[#0D121B] xl:w-76">
+        <div className="border-b border-slate-800 px-3 py-2.5 space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
               Exam Filmstrip
@@ -385,28 +488,68 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
               {filteredAssets.length} / {archive.assets.length}
             </span>
           </div>
+
           <select
             aria-label="Filter by patient"
             value={patientFilter}
-            onChange={(e) => setPatientFilter(e.target.value)}
-            className="mt-2 w-full rounded border border-slate-700 bg-[#07090E] px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+            onChange={(e) => {
+              setPatientFilter(e.target.value);
+              setKindFilter('all');
+            }}
+            className="w-full rounded border border-slate-700 bg-[#07090E] px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
           >
             <option value="all">All Patients ({archive.patients.length})</option>
-            {archive.patients.map((p) => (
-              <option key={p.patientIndex} value={String(p.patientIndex)}>
-                {p.name} — {p.speciesLabel.split(' ')[0]} ({p.patientId})
-              </option>
-            ))}
+            {archive.patients.map((p) => {
+              const cnt = archive.assets.filter((a) => a.patientIndex === p.patientIndex).length;
+              return (
+                <option key={p.patientIndex} value={String(p.patientIndex)}>
+                  {p.name} ({cnt}) — {p.speciesLabel.split(' ')[0]}
+                </option>
+              );
+            })}
           </select>
+
+          {/* Asset Kind Segmented Filter: All | CIN | FRM | Meas */}
+          <div className="grid grid-cols-4 gap-1 text-[10px] font-mono">
+            {(
+              [
+                ['all', `All ${filterCounts.all}`],
+                ['cin', `CIN ${filterCounts.cin}`],
+                ['frm', `FRM ${filterCounts.frm}`],
+                ['measured', `Meas ${filterCounts.measured}`],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setKindFilter(key)}
+                className={`rounded border py-1 text-center tabular-nums transition-colors ${
+                  kindFilter === key
+                    ? 'border-cyan-500 bg-cyan-500/15 text-cyan-300'
+                    : 'border-slate-800 bg-[#07090E] text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
           {filteredAssets.map((asset) => {
             const selected = asset.assetId === activeAsset?.assetId;
             const p = asset.patientIndex !== null ? patientMap.get(asset.patientIndex) : null;
-            const probe = asset.vm?.probeName ?? asset.dcmRegion?.probeName ?? 'DP-50';
-            const exam = asset.backend?.examModeCaption ?? asset.dcmRegion?.examName ?? 'Ultrasound';
-            const probeGeom = asset.vm?.probeType === 'convex' ? 'Convex' : 'Linear';
+            const probe = asset.vm?.probeName ?? asset.dcmRegion?.probeName ?? (asset.assetType === 'BMP' ? 'DP-50 OS' : 'DP-50');
+            const exam = asset.backend?.examModeCaption ?? asset.dcmRegion?.examName ?? (asset.assetType === 'BMP' ? 'Screen BMP' : 'Ultrasound');
+            const hasPlayableCine = asset.assetType === 'CIN' && asset.hasRawBeamData && asset.frameCount > 1;
+            const statusText = hasPlayableCine
+              ? `CIN ${asset.frameCount}F LIVE`
+              : asset.assetType === 'CIN'
+                ? `CIN Preview (${asset.declaredFrameCount}F)`
+                : asset.hasRawBeamData
+                  ? 'FRM DSP'
+                  : 'BMP Screen';
+
             return (
               <button
                 key={asset.assetId}
@@ -423,6 +566,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                     <img
                       src={asset.thumbnailUrl}
                       alt={`${probe} ${exam} capture`}
+                      loading="lazy"
                       className="h-full w-full object-cover opacity-90 transition-opacity group-hover:opacity-100"
                     />
                   ) : (
@@ -430,10 +574,18 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                       RAW BEAM DATA
                     </div>
                   )}
-                  <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/90 via-black/60 to-transparent px-2 py-1.5 font-mono text-[10px] tabular-nums">
+                  <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/95 via-black/65 to-transparent px-2 py-1.5 font-mono text-[10px] tabular-nums">
                     <span className="font-medium text-cyan-300">{probe}</span>
-                    <span className="text-slate-300">
-                      {asset.hasRawBeamData ? `${asset.frameCount}F DSC` : 'SCREEN'}
+                    <span
+                      className={
+                        hasPlayableCine
+                          ? 'font-semibold text-emerald-400'
+                          : asset.hasRawBeamData
+                            ? 'text-slate-200'
+                            : 'text-slate-400'
+                      }
+                    >
+                      {statusText}
                     </span>
                   </div>
                 </div>
@@ -442,24 +594,29 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                     <span className="truncate text-xs font-medium text-slate-100">
                       {p ? p.name : 'DP-50 Study'} · {exam}
                     </span>
-                    <span className="shrink-0 font-mono text-[10px] text-slate-400">
-                      {probeGeom}
-                    </span>
+                    {asset.machineMeasurements.length > 0 && (
+                      <span className="shrink-0 font-mono text-[10px] font-medium text-amber-300">
+                        {asset.machineMeasurements.length} Dist
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 flex items-center justify-between font-mono text-[10px] tabular-nums text-slate-500">
                     <span className="truncate">{asset.assetId}</span>
-                    <span>
-                      {asset.vm ? `${(asset.vm.depthMm / 10).toFixed(1)}cm` : ''}
-                    </span>
+                    <span>{asset.vm ? `${(asset.vm.depthMm / 10).toFixed(1)}cm` : asset.assetType}</span>
                   </div>
                 </div>
               </button>
             );
           })}
+          {filteredAssets.length === 0 && (
+            <div className="rounded border border-slate-800 bg-[#07090E] p-4 text-center text-xs text-slate-500">
+              No matching captures for this filter.
+            </div>
+          )}
         </div>
       </aside>
 
-      {/* CENTER: Authentic Mindray DP-50 Monitor + Caliper Overlay + Cine Transport */}
+      {/* CENTER: Authentic Mindray DP-50 Monitor + Machine/Manual Calipers + Cine Transport */}
       <section className="flex min-w-0 flex-1 flex-col bg-[#07090E]">
         {/* Single-row clinical instrument bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#0D121B] px-3.5 py-2">
@@ -521,6 +678,21 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {activeAsset && activeAsset.machineMeasurements.length > 0 && viewMode === 'dsc' && (
+              <button
+                type="button"
+                onClick={() => setShowMachineCalipers((v) => !v)}
+                title="Toggle saved Mindray DP-50 machine calipers (app.dat)"
+                className={`flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium transition-colors ${
+                  showMachineCalipers
+                    ? 'border-amber-500/70 bg-amber-500/15 text-amber-300'
+                    : 'border-slate-700 bg-[#07090E] text-slate-400 hover:border-slate-600'
+                }`}
+              >
+                <Crosshair className="h-3.5 w-3.5" />
+                Saved ({activeAsset.machineMeasurements.length})
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setToolMode(toolMode === 'distance' ? 'pointer' : 'distance')}
@@ -551,7 +723,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
               <button
                 type="button"
                 onClick={() => setCalipers([])}
-                title="Clear all calipers"
+                title="Clear user calipers"
                 className="flex items-center gap-1 rounded border border-slate-700 bg-[#07090E] px-2 py-1 text-xs text-slate-400 hover:border-rose-500/50 hover:text-rose-300"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -586,7 +758,6 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
           className="relative flex flex-1 flex-col items-center justify-center overflow-hidden p-3"
         >
           <div className="relative flex w-full max-w-[780px] flex-col overflow-hidden rounded border border-slate-800 bg-black shadow-2xl">
-            {/* B-Mode / Original DP-50 Monitor Viewport */}
             <div className="relative aspect-[4/3] w-full bg-black select-none">
               {viewMode === 'dsc' && activeAsset?.hasRawBeamData ? (
                 <canvas
@@ -610,14 +781,13 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
               {/* Authentic Mindray DP-50 Clinical HUD Overlay (shown on Live DSP view) */}
               {showHud && viewMode === 'dsc' && activeAsset && (
                 <>
-                  {/* Top clinical header strip */}
                   <div className="pointer-events-none absolute inset-x-0 top-0 flex items-start justify-between bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3.5 py-2 font-mono text-[11px] leading-tight">
                     <div>
                       <div className="flex items-center gap-2 text-cyan-300">
                         <span className="font-semibold tracking-wide">MINDRAY</span>
                         <span className="text-slate-300">{archive.machineType}</span>
                         <span className="text-slate-500">
-                          {activeAsset.appXml?.sysSoftBuild ?? '5.4.1'}
+                          {activeAsset.appXml?.sysSoftBuild?.split(' ')[0] ?? '5.4.1'}
                         </span>
                       </div>
                       <div className="mt-0.5 text-slate-200">
@@ -657,7 +827,6 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
 
                   {/* Right Grayscale Ramp + Calibrated Depth Ruler + Focus Marker */}
                   <div className="pointer-events-none absolute inset-y-12 right-2.5 flex items-stretch gap-2">
-                    {/* Vertical Grayscale / Tint Ramp LUT */}
                     <div className="flex flex-col items-center justify-between">
                       <span className="font-mono text-[9px] text-slate-400">255</span>
                       <div
@@ -666,8 +835,6 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                       />
                       <span className="font-mono text-[9px] text-slate-400">0</span>
                     </div>
-
-                    {/* Depth Scale Ruler */}
                     <div className="relative w-10 border-l border-slate-700/80 font-mono text-[9px] tabular-nums text-slate-400">
                       {depthTicks.map((cm) => {
                         const pct = Math.min(100, (cm / Math.max(0.1, depthCm)) * 100);
@@ -682,7 +849,6 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                           </div>
                         );
                       })}
-                      {/* Focus depth marker triangle */}
                       <div
                         style={{
                           top: `${Math.max(4, Math.min(96, (focusCm / Math.max(0.1, depthCm)) * 100))}%`,
@@ -696,7 +862,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                 </>
               )}
 
-              {/* Interactive SVG Caliper & M-Line Overlay */}
+              {/* Interactive SVG Overlay: M-Line + Saved DP-50 Machine Calipers + User Calipers */}
               <svg
                 viewBox={`0 0 ${CANVAS_W} ${CANVAS_H}`}
                 onMouseDown={handleSvgMouseDown}
@@ -711,7 +877,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                       : 'cursor-default'
                 }`}
               >
-                {/* M-Mode Sampling Line when B+M Mode is active */}
+                {/* M-Mode Sampling Line */}
                 {viewMode === 'dsc' && scanMode === 'BM' && (
                   <g>
                     <line
@@ -730,7 +896,54 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                   </g>
                 )}
 
-                {/* Existing & Draft Measurements */}
+                {/* Saved Mindray DP-50 Machine Calipers (decoded from app.xml + app.dat) */}
+                {projectedMachineCalipers.map((mc) => (
+                  <g key={`mc-${mc.channel}`}>
+                    <line
+                      x1={mc.p1.x}
+                      y1={mc.p1.y}
+                      x2={mc.p2.x}
+                      y2={mc.p2.y}
+                      stroke="#F8FAFC"
+                      strokeWidth="1.2"
+                      strokeDasharray="2 4"
+                      opacity="0.9"
+                    />
+                    {[mc.p1, mc.p2].map((pt, i) => (
+                      <g key={i}>
+                        <line
+                          x1={pt.x - 5}
+                          y1={pt.y}
+                          x2={pt.x + 5}
+                          y2={pt.y}
+                          stroke="#F8FAFC"
+                          strokeWidth="1.5"
+                        />
+                        <line
+                          x1={pt.x}
+                          y1={pt.y - 5}
+                          x2={pt.x}
+                          y2={pt.y + 5}
+                          stroke="#F8FAFC"
+                          strokeWidth="1.5"
+                        />
+                      </g>
+                    ))}
+                    <text
+                      x={mc.p1.x - 10}
+                      y={mc.p1.y + 4}
+                      fill="#F8FAFC"
+                      fontSize="11"
+                      fontWeight="600"
+                      fontFamily="IBM Plex Mono, monospace"
+                      textAnchor="end"
+                    >
+                      {mc.channel}
+                    </text>
+                  </g>
+                ))}
+
+                {/* Interactive User Calipers */}
                 {[...calipers, ...(draftCaliper ? [{ id: -1, ...draftCaliper }] : [])].map(
                   (m, idx) => {
                     const color = m.id === -1 ? '#38BDF8' : '#22D3EE';
@@ -777,7 +990,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                             fontFamily="IBM Plex Mono, monospace"
                             textAnchor="middle"
                           >
-                            {m.id === -1 ? label : `${idx + 1}: ${label}`}
+                            {m.id === -1 ? label : `U${idx + 1}: ${label}`}
                           </text>
                         </g>
                       );
@@ -806,7 +1019,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                           fontFamily="IBM Plex Mono, monospace"
                           textAnchor="middle"
                         >
-                          {m.id === -1 ? label : `${idx + 1}: ${label}`}
+                          {m.id === -1 ? label : `U${idx + 1}: ${label}`}
                         </text>
                       </g>
                     );
@@ -814,14 +1027,40 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
                 )}
               </svg>
 
-              {/* Caliper Summary Readout Box (authentic Mindray bottom-left clinical box) */}
+              {/* Authentic Mindray Bottom-Right Saved Machine Measurement Box (on Live DSP) */}
+              {projectedMachineCalipers.length > 0 && (
+                <div className="pointer-events-none absolute right-14 bottom-2.5 overflow-hidden rounded border border-slate-600/80 bg-black/90 font-mono text-[11px] tabular-nums">
+                  <div className="bg-sky-700/80 px-2.5 py-0.5 text-[10px] font-semibold text-white">
+                    DP-50 Saved Meas
+                  </div>
+                  <div className="divide-y divide-slate-800 px-2.5 py-1 text-slate-100">
+                    {projectedMachineCalipers.map((mc) => (
+                      <div key={mc.channel} className="flex items-center justify-between gap-4 py-0.5">
+                        <span className="text-slate-400">
+                          {mc.channel} {mc.label}
+                        </span>
+                        <span className="font-semibold text-white">{mc.displayValue}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* User-drawn Caliper Readout Box (bottom-left) */}
               {calipers.length > 0 && (
-                <div className="pointer-events-none absolute bottom-2.5 left-3 rounded border border-slate-700/80 bg-black/80 px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-amber-300">
+                <div className="pointer-events-none absolute bottom-2.5 left-3 rounded border border-slate-700/80 bg-black/85 px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-amber-300">
                   {calipers.map((m, idx) => (
                     <div key={m.id}>
-                      {idx + 1} {m.kind === 'distance' ? 'Dist' : 'Area'} {computeMeasurementText(m)}
+                      U{idx + 1} {m.kind === 'distance' ? 'Dist' : 'Area'} {computeMeasurementText(m)}
                     </div>
                   ))}
+                </div>
+              )}
+
+              {/* Helpful indicator for preview-only CINs when viewing bundled sample */}
+              {activeAsset && activeAsset.assetType === 'CIN' && !activeAsset.hasRawBeamData && (
+                <div className="pointer-events-none absolute bottom-2.5 left-3 rounded border border-slate-700 bg-black/85 px-2.5 py-1 font-mono text-[10px] text-slate-300">
+                  Cineloop Preview ({activeAsset.declaredFrameCount}F in full backup) · Open local DP-50 folder or pick a <span className="text-emerald-400">CIN LIVE</span> clip
                 </div>
               )}
 
@@ -837,7 +1076,8 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
               <div className="relative border-t border-slate-800 bg-black">
                 <div className="flex items-center justify-between border-b border-slate-900 px-3 py-1 font-mono text-[10px] text-slate-400">
                   <span className="text-cyan-400">
-                    M-MODE SWEEP · BEAM LINE {Math.round(mLineNorm * (projectionMeta?.numLines ?? 128))} /{' '}
+                    M-MODE SWEEP · BEAM LINE{' '}
+                    {Math.round(mLineNorm * (projectionMeta?.numLines ?? 128))} /{' '}
                     {projectionMeta?.numLines ?? 128}
                   </span>
                   <span>Drag across B-mode image to reposition M-line</span>
@@ -858,7 +1098,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              disabled={!activeAsset || activeAsset.frameCount <= 1}
+              disabled={!canPlayCine}
               onClick={() => setIsPlaying((p) => !p)}
               className="flex h-7 w-7 items-center justify-center rounded border border-slate-700 bg-[#07090E] text-cyan-300 hover:border-cyan-500 disabled:opacity-40"
               title={isPlaying ? 'Pause cine loop' : 'Play cine loop'}
@@ -867,10 +1107,12 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
             </button>
             <button
               type="button"
-              disabled={!activeAsset || activeAsset.frameCount <= 1}
+              disabled={!canPlayCine}
               onClick={() =>
                 setFrameIndex((prev) =>
-                  activeAsset ? (prev - 1 + activeAsset.frameCount) % activeAsset.frameCount : 0,
+                  activeAsset && activeAsset.frameCount > 0
+                    ? (prev - 1 + activeAsset.frameCount) % activeAsset.frameCount
+                    : 0,
                 )
               }
               className="flex h-7 w-7 items-center justify-center rounded border border-slate-700 bg-[#07090E] text-slate-300 hover:border-slate-500 disabled:opacity-40"
@@ -880,9 +1122,13 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
             </button>
             <button
               type="button"
-              disabled={!activeAsset || activeAsset.frameCount <= 1}
+              disabled={!canPlayCine}
               onClick={() =>
-                setFrameIndex((prev) => (activeAsset ? (prev + 1) % activeAsset.frameCount : 0))
+                setFrameIndex((prev) =>
+                  activeAsset && activeAsset.frameCount > 0
+                    ? (prev + 1) % activeAsset.frameCount
+                    : 0,
+                )
               }
               className="flex h-7 w-7 items-center justify-center rounded border border-slate-700 bg-[#07090E] text-slate-300 hover:border-slate-500 disabled:opacity-40"
               title="Next frame"
@@ -890,8 +1136,11 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
               <ChevronRight className="h-4 w-4" />
             </button>
             <span className="ml-1.5 font-mono text-xs tabular-nums text-slate-200">
-              Frame {Math.min(frameIndex + 1, activeAsset?.frameCount ?? 1)} /{' '}
-              {activeAsset?.frameCount ?? 1}
+              {activeAsset?.hasRawBeamData
+                ? `Frame ${Math.min(frameIndex + 1, activeAsset.frameCount)} / ${activeAsset.frameCount}`
+                : activeAsset?.assetType === 'CIN'
+                  ? `Preview (${activeAsset.declaredFrameCount}F)`
+                  : 'Still Screen'}
             </span>
           </div>
 
@@ -901,10 +1150,10 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
               min={0}
               max={Math.max(0, (activeAsset?.frameCount ?? 1) - 1)}
               value={frameIndex}
-              disabled={!activeAsset || activeAsset.frameCount <= 1}
+              disabled={!canPlayCine}
               onChange={(e) => setFrameIndex(Number(e.target.value))}
               aria-label="Cine frame scrubber"
-              className="h-1.5 flex-1 cursor-pointer appearance-none rounded bg-slate-800 accent-cyan-400"
+              className="h-1.5 flex-1 cursor-pointer appearance-none rounded bg-slate-800 accent-cyan-400 disabled:opacity-40"
             />
             <select
               aria-label="Playback speed"
@@ -913,7 +1162,8 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
               className="rounded border border-slate-700 bg-[#07090E] px-2 py-1 font-mono text-[11px] text-slate-300 focus:border-cyan-500 focus:outline-none"
             >
               <option value={6}>6 FPS</option>
-              <option value={12}>12 FPS</option>
+              <option value={10}>10 FPS</option>
+              <option value={15}>15 FPS</option>
               <option value={24}>24 FPS</option>
               <option value={30}>30 FPS</option>
             </select>
@@ -997,7 +1247,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
             </div>
           </div>
 
-          {/* Core Acoustic Sliders: Gain, Dynamic Range, Zoom, Rejection */}
+          {/* Core Acoustic Sliders */}
           <div className="space-y-3 border-t border-slate-800 pt-3">
             <div>
               <div className="mb-1 flex justify-between text-xs">
@@ -1145,7 +1395,7 @@ export const Dp50WorkstationView: React.FC<Dp50WorkstationViewProps> = ({
             </div>
           </div>
 
-          {/* Hardware Switches: THI, H-Flip, V-Flip, Invert */}
+          {/* Hardware Switches */}
           <div className="grid grid-cols-2 gap-1.5 border-t border-slate-800 pt-3">
             <button
               type="button"

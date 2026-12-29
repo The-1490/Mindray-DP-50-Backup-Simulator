@@ -222,15 +222,25 @@ export const Dp50IStationView: React.FC<Dp50IStationViewProps> = ({
                         <div>
                           <div className="flex items-center justify-between gap-2">
                             <span className="truncate font-mono text-xs font-semibold text-cyan-300">
-                              {asset.vm?.probeName ?? 'DP-50'}
+                              {asset.vm?.probeName ?? (asset.assetType === 'BMP' ? 'DP-50 OS' : 'DP-50')}
                             </span>
                             <span className="font-mono text-[10px] text-slate-400">
-                              {asset.hasRawBeamData ? `${asset.frameCount}F Beam` : 'Screen'}
+                              {asset.assetType === 'CIN' && asset.hasRawBeamData && asset.frameCount > 1
+                                ? `CIN ${asset.frameCount}F LIVE`
+                                : asset.assetType === 'CIN'
+                                  ? `CIN (${asset.declaredFrameCount}F)`
+                                  : asset.hasRawBeamData
+                                    ? 'FRM DSP'
+                                    : 'BMP Screen'}
                             </span>
                           </div>
                           <div className="mt-0.5 text-xs text-slate-200">
-                            {asset.backend?.examModeCaption ?? 'Ultrasound'} ·{' '}
-                            {asset.vm?.probeType === 'convex' ? 'Convex Sector' : 'Linear Array'}
+                            {asset.backend?.examModeCaption ?? (asset.assetType === 'BMP' ? 'Screen Capture' : 'Ultrasound')}
+                            {asset.machineMeasurements.length > 0 && (
+                              <span className="ml-2 font-mono text-[10px] text-amber-300">
+                                · {asset.machineMeasurements.length} Saved Meas
+                              </span>
+                            )}
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">
                             {asset.assetId}
@@ -250,8 +260,8 @@ export const Dp50IStationView: React.FC<Dp50IStationViewProps> = ({
                 </div>
               ) : (
                 <div className="rounded border border-slate-800 bg-[#0D121B] px-4 py-3 text-xs text-slate-400">
-                  No raw asset folders are bundled for this patient in the lightweight sample. Open
-                  your full local Mindray DP-50 backup folder to inspect all studies and cine loops.
+                  No raw asset folders are bundled for this patient. Open your local Mindray DP-50
+                  backup folder to inspect all studies and cine loops.
                 </div>
               )}
             </div>
@@ -279,11 +289,11 @@ export const Dp50IStationView: React.FC<Dp50IStationViewProps> = ({
                         <div>
                           <span className="font-medium text-slate-200">{ser.examLabel}</span>
                           <span className="ml-2 font-mono text-[11px] text-slate-500">
-                            {ser.seriesPath}
+                            Series #{ser.seriesIndex} · {ser.seriesPath}
                           </span>
                         </div>
                         <span className="font-mono text-[11px] tabular-nums text-cyan-400">
-                          {ser.imageCount} FRM · {ser.clipCount} CIN
+                          {ser.imageCount} FRM · {ser.clipCount} CIN ({ser.examFiles.length} files)
                         </span>
                       </div>
 
@@ -332,7 +342,7 @@ export const Dp50IStationView: React.FC<Dp50IStationViewProps> = ({
                                           onClick={() => onOpenAssetInWorkstation(ef.assetId)}
                                           className="text-cyan-400 hover:underline"
                                         >
-                                          Simulate
+                                          Open
                                         </button>
                                       ) : (
                                         <span className="text-slate-600">Index only</span>
@@ -357,13 +367,11 @@ export const Dp50IStationView: React.FC<Dp50IStationViewProps> = ({
                 <h4 className="mb-2 text-xs font-semibold tracking-wider text-slate-400 uppercase">
                   Recorded Measurements (PRIVATE.PID · HistMeasTable)
                 </h4>
-                <div className="grid grid-cols-2 gap-2 font-mono text-xs sm:grid-cols-3">
+                <div className="grid grid-cols-2 gap-2 font-mono text-xs sm:grid-cols-4">
                   {patientMeasurements.map((m, i) => (
                     <div key={i} className="rounded border border-slate-800 bg-[#07090E] p-2">
-                      <div className="text-[10px] text-slate-500">
-                        {m.qualifier || `DataId #${m.dataId}`}
-                      </div>
-                      <div className="mt-0.5 text-cyan-300 tabular-nums">{m.value}</div>
+                      <div className="text-[10px] text-slate-500">{m.label}</div>
+                      <div className="mt-0.5 text-amber-300 tabular-nums">{m.displayValue}</div>
                     </div>
                   ))}
                 </div>

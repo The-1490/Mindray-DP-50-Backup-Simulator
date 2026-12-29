@@ -131,9 +131,10 @@ export interface Dp50SeriesRecord {
 
 export interface Dp50PrivateExamFile {
   examFileIndex: number;
+  seriesIndex: number;
   filename: string;
   assetId: string;
-  imgType: 'FRM' | 'CIN';
+  imgType: 'FRM' | 'CIN' | 'BMP';
   savedDateDisplay: string;
   fileLengthBytes: number;
   instanceNumber: number;
@@ -142,12 +143,31 @@ export interface Dp50PrivateExamFile {
 }
 
 export interface Dp50MeasurementRecord {
+  seriesIndex: number;
   category: number;
   qualifier: string;
+  label: string;
   dataId: number;
   value: string;
+  numericValue: number | null;
   unitCode: number;
+  unitLabel: string;
+  displayValue: string;
   valid: number;
+}
+
+export interface Dp50MachineMeasurement {
+  channel: number;
+  label: string;
+  shape: 'line';
+  /** Original Mindray DP-50 1024x768 display coordinates */
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+  valueMm: number;
+  unitCode: number;
+  displayValue: string;
 }
 
 export interface Dp50AssetBundle {
@@ -155,14 +175,18 @@ export interface Dp50AssetBundle {
   patientIndex: number | null;
   patientPath: string;
   seriesPath: string;
-  assetType: 'FRM' | 'CIN';
+  assetType: 'FRM' | 'CIN' | 'BMP';
   captureDateDisplay: string;
   vm: Dp50VirtualMachineParams | null;
   backend: Dp50BackEndParams | null;
   dcmRegion: Dp50DcmRegionParams | null;
   appXml: Dp50AppXmlInfo | null;
+  machineMeasurements: Dp50MachineMeasurement[];
   frameTable: Dp50FrameIndexEntry[];
+  /** Number of playable raw beam frames actually available in BC_CinePartition0.bin */
   frameCount: number;
+  /** Number of frames declared in VirtualMachine.bin / header (e.g. 410 for full clinic cine) */
+  declaredFrameCount: number;
   hasRawBeamData: boolean;
   rawBeamSizeBytes: number;
   hasThumbnail: boolean;
@@ -452,6 +476,97 @@ export function parseAppXml(xml: string): Dp50AppXmlInfo {
   };
 }
 
+function readBinRef(block: string, tagName: string): { offset: number; length: number } | null {
+  const re = new RegExp(
+    `<${tagName}[^>]*format="bin"[^>]*>.*?<offset[^>]*value="(\\d+)"[^>]*/>.*?<length[^>]*value="(\\d+)"[^>]*/>.*?</${tagName}>`,
+    'i',
+  );
+  const m = re.exec(block);
+  if (!m) return null;
+  return {
+    offset: Number.parseInt(m[1], 10),
+    length: Number.parseInt(m[2], 10),
+  };
+}
+
+/**
+ * Decode Mindray DP-50 saved machine calipers from app.xml + app.dat binary offsets.
+ * Coordinates (startX, startY, endX, endY) are in the native 1024x768 DP-50 screen space
+ * anchored by appXml.imageRect (LEFT/TOP/RIGHT/BOTTOM) and DcmRegionPara.txt (VirX/VirY/PhyDelta).
+ */
+export function parseAppMeasurements(
+  appXml: string,
+  appDatBytes: Uint8Array | null,
+): Dp50MachineMeasurement[] {
+  if (!appXml || !appDatBytes || appDatBytes.length < 16) return [];
+
+  const view = new DataView(appDatBytes.buffer, appDatBytes.byteOffset, appDatBytes.byteLength);
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const results: Dp50MachineMeasurement[] = [];
+
+  const ctrlRe = /<Measurement_Single_Controller(\d+)>([\s\S]*?)<\/Measurement_Single_Controller\1>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = ctrlRe.exec(appXml)) !== null) {
+    const idx = Number.parseInt(match[1], 10);
+    const block = match[2];
+
+    const chanMatch = /<Measurement_Controller_Channel[^>]*value="(\d+)"/i.exec(block);
+    const channel = chanMatch ? Number.parseInt(chanMatch[1], 10) : idx + 1;
+
+    const startRef = readBinRef(block, 'start');
+    const endRef = readBinRef(block, 'end');
+    if (!startRef || !endRef) continue;
+    if (startRef.offset + 4 > appDatBytes.length || endRef.offset + 4 > appDatBytes.length) continue;
+
+    const startX = view.getInt16(startRef.offset, true);
+    const startY = view.getInt16(startRef.offset + 2, true);
+    const endX = view.getInt16(endRef.offset, true);
+    const endY = view.getInt16(endRef.offset + 2, true);
+
+    const nameRef = readBinRef(block, 'name');
+    let label = 'Dist';
+    if (nameRef && nameRef.offset + nameRef.length <= appDatBytes.length) {
+      const rawName = decoder
+        .decode(appDatBytes.subarray(nameRef.offset, nameRef.offset + nameRef.length))
+        .replace(/\0+$/g, '')
+        .trim();
+      if (rawName) label = rawName;
+    }
+
+    const unitMatch = /<unit[^>]*value="(\d+)"/i.exec(block);
+    const unitCode = unitMatch ? Number.parseInt(unitMatch[1], 10) : 3002;
+
+    const dataRef = readBinRef(block, 'data');
+    let valueMm = 0;
+    if (dataRef && dataRef.length >= 4 && dataRef.offset + 4 <= appDatBytes.length) {
+      const f = view.getFloat32(dataRef.offset, true);
+      if (Number.isFinite(f)) valueMm = f;
+    }
+
+    const displayValue =
+      unitCode === 3002
+        ? valueMm >= 10
+          ? `${(valueMm / 10).toFixed(2)} cm`
+          : `${valueMm.toFixed(1)} mm`
+        : `${valueMm.toFixed(2)}`;
+
+    results.push({
+      channel,
+      label,
+      shape: 'line',
+      startX,
+      startY,
+      endX,
+      endY,
+      valueMm,
+      unitCode,
+      displayValue,
+    });
+  }
+
+  return results.sort((a, b) => a.channel - b.channel);
+}
+
 export function parseVirtualMachineBin(bytes: Uint8Array): Dp50FrameIndexEntry[] {
   const entries: Dp50FrameIndexEntry[] = [];
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -573,11 +688,18 @@ export function parsePrivatePid(bytes: Uint8Array): {
     const filename = str(r, 'TAG_ExamFiles');
     const assetId = filename.replace(/\.[^.]+$/, '');
     const imgTypeNum = num(r, 'TAG_ImgType', 1);
+    const imgType: 'FRM' | 'CIN' | 'BMP' =
+      imgTypeNum === 0 || /\.(BMP|PNG|JPG)$/i.test(filename)
+        ? 'BMP'
+        : imgTypeNum === 2 || /\.CIN$/i.test(filename)
+          ? 'CIN'
+          : 'FRM';
     return {
       examFileIndex: num(r, 'TAG_ExamFileIndex'),
+      seriesIndex: num(r, 'TAG_SeriesIndex'),
       filename,
       assetId,
-      imgType: imgTypeNum === 2 || /\.CIN$/i.test(filename) ? 'CIN' : 'FRM',
+      imgType,
       savedDateDisplay: decodeMindrayTimestamp(r.TAG_ImgSavedDateTime).display,
       fileLengthBytes: num(r, 'TAG_ExamFileLength'),
       instanceNumber: num(r, 'TAG_InstanceNumber'),
@@ -588,15 +710,45 @@ export function parsePrivatePid(bytes: Uint8Array): {
 
   const measurements: Dp50MeasurementRecord[] = db
     .readTable('HistMeasTable')
-    .map((r) => ({
-      category: num(r, 'Category'),
-      qualifier: str(r, 'Qualifier'),
-      dataId: num(r, 'DataId'),
-      value: str(r, 'Value'),
-      unitCode: num(r, 'Unit'),
-      valid: num(r, 'Valid'),
-    }))
-    .filter((m) => m.value !== '');
+    .filter((r) => {
+      const cat = num(r, 'Category', 0);
+      const unit = num(r, 'Unit', 0);
+      const dataType = num(r, 'DataType', 0);
+      const val = str(r, 'Value');
+      // Exclude Mindray's 225 built-in OB template rows (Category=11 / Unit=13000 / DataType=12)
+      return val !== '' && cat !== 11 && unit !== 13000 && dataType !== 12;
+    })
+    .map((r) => {
+      const dataId = num(r, 'DataId');
+      const unitCode = num(r, 'Unit');
+      const rawVal = str(r, 'Value');
+      const numericValue = Number.parseFloat(rawVal);
+      const validNum = Number.isFinite(numericValue) ? numericValue : null;
+      const resultNo = num(r, 'ResultNo', 0);
+      const baseLabel = dataId === 100069 ? 'Dist' : `Meas #${dataId}`;
+      const label = resultNo === -1 ? `${baseLabel} (Avg)` : `${baseLabel} #${resultNo + 1}`;
+      const unitLabel = unitCode === 3002 ? 'mm' : `u${unitCode}`;
+      const displayValue =
+        validNum !== null && unitCode === 3002
+          ? validNum >= 10
+            ? `${(validNum / 10).toFixed(2)} cm`
+            : `${validNum.toFixed(2)} mm`
+          : rawVal;
+
+      return {
+        seriesIndex: num(r, 'TAG_SeriesIndex'),
+        category: num(r, 'Category'),
+        qualifier: str(r, 'Qualifier'),
+        label,
+        dataId,
+        value: rawVal,
+        numericValue: validNum,
+        unitCode,
+        unitLabel,
+        displayValue,
+        valid: num(r, 'Valid'),
+      };
+    });
 
   return { examFiles, measurements };
 }
