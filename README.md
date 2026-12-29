@@ -1,73 +1,23 @@
-# Project CIN/FRM Viewer
+# Mindray DP-50 Backup Simulator & Ultrasound Workstation
 
-A medical and technical `.CIN` / `.FRM` file viewer paired with a Model Context Protocol (MCP) server and Gemini analyst.
+A browser-native **Mindray DP-50 Vet** backup archive reader, real-time ultrasound Digital Scan Conversion (DSC) console simulator, and Model Context Protocol (MCP) server. Designed to run both as a static **GitHub Pages** web application (zero backend required) and as a full-stack Express + MCP + Gemini workstation.
 
-## Supported Formats
+## Capabilities
 
-- **Mindray Ultrasound Index Manifests (`.FRM` / `.CIN`)**: Decodes 26-byte system-relevant study pointers (`1` = Single Frame `FRM`, `2` = Multi-Frame Cine Loop `CIN`), extracts capture timestamps (`YYYYMMDDHHMMSS`), acquisition sequence numbers, clinical exam presets (`SMP`, `ABD`, `OB`, `CAR`, etc.), verifies extension/asset ID integrity, and detects missing sequence slots across a study. Supports linking companion `.PNG` / `.JPG` / `.BMP` images by filename stem.
-- **Kodak Cineon (`.CIN`)**: Parses big-endian and little-endian Cineon headers (`0x802A5FD7` / `0xD75F2A80`) and decodes 10-bit packed RGB or 8-bit rasters to canvas and PNG.
-- **Binary Embedded-Frame Containers (`.CIN` / `.FRM`)**: Scans binary containers for embedded JPEG, PNG, and BMP frames, enabling multi-frame cine playback and frame extraction.
-- **Proprietary Raw Binary Containers**: Provides entropy analysis, ASCII string extraction, hex/ASCII inspection, and manual raw raster calibration (`gray8`, `gray16le`, `rgb24`, `rgba32`).
+- **Zero-Dependency SQLite 3 PID Parser**: Decodes Mindray `BASICINFO.PID` (`PatientBasicInfo`, `PatientStudyInfo`, `PatientSeriesInfo`) and per-patient `PRIVATE.PID` (`ExamFiles`, `HistMeasTable`) directly in the browser or Node.js.
+- **Real-Time Digital Scan Conversion (DSC)**: Reconstructs raw 8-bit beamformer data (`BC_CinePartition0.bin` indexed by `VirtualMachine.bin`) for both **Linear (`75L38EA`)** and **Micro-Convex (`65C15EAV`)** probes.
+- **Mindray DP-50 Hardware Console Controls**: 8-Band TGC sliders (`T1`–`T8`), Gain, Dynamic Range (`30–140 dB`), iClear speckle reduction (`0–4`), Gray Map (`1–8`), Tint/Colorize LUTs, Rejection, THI, H/V Flip, Zoom, and one-click restore to `BackEndSystem.txt` presets.
+- **B-Mode & B+M Mode Sweep**: Drag the M-line cursor across the live B-mode scan to inspect the real-time Time-Motion trace.
+- **Calibrated Clinical Calipers**: Distance (`mm` / `cm`) and Ellipse Area (`cm²`) calibrated from `VirtualMachine.txt` geometry and `DcmRegionPara.txt` (`PhyDeltaX` / `PhyDeltaY`).
+- **Local Backup Folder & Large Cine Loop Support**: Open any local Mindray DP-50 backup folder via **Open DP-50 Backup** or drag-and-drop. Uses lazy `File.slice()` frame streaming so 60 MB+ multi-hundred-frame cine loops scrub smoothly.
+- **Mindray DP-50 MCP Server**: Exposes `list_dp50_patients`, `inspect_dp50_exam`, `get_dp50_dsp_parameters`, `render_dp50_ultrasound_frame` (returns PNG image blocks), and `audit_dp50_backup` over Streamable HTTP (`/mcp`) and `stdio` (`npm run mcp:stdio`).
 
-## MCP Server
-
-Implements the official `@modelcontextprotocol/sdk` over both **Streamable HTTP** (`POST /mcp`) and **stdio** (`npm run mcp:stdio`).
-
-### Tools
-
-- `list_cin_frm_files` — List workspace `.CIN`/`.FRM` files with optional extension and exam preset filters.
-- `inspect_cin_frm_file` — Return parsed header fields, manifest data, embedded frames, CRC-32, entropy, and integrity checks.
-- `read_file_hex` — Return bounded hex and ASCII byte dumps at any byte offset.
-- `extract_frame_preview` — Extract a decoded frame as an MCP image block (PNG/JPEG/BMP) for visual inspection by Gemini.
-- `analyze_study_timeline` — Group captures by exam preset, compute inter-capture intervals, and detect missing sequence indices.
-- `compare_cin_frm_files` — Compare two files structurally and byte-for-byte.
-
-### Resources & Prompts
-
-- `cin-frm://workspace/manifest` and `cin-frm://file/{filename}`
-- `audit_ultrasound_study` and `diagnose_file_format`
-
-## Running Locally
+## Scripts
 
 ```bash
 npm install
-npm run dev
-```
-
-Set `GEMINI_API_KEY` in your environment (see `.env.example`) to enable the in-app Gemini Analyst.
-
-### Connect Gemini CLI / Cursor (stdio MCP)
-
-```json
-{
-  "mcpServers": {
-    "cin-frm-viewer": {
-      "command": "npx",
-      "args": ["tsx", "src/mcp/stdio.ts"],
-      "env": {
-        "CIN_FRM_DIR": "./samples"
-      }
-    }
-  }
-}
-```
-
-## GitHub Pages (Static Web Deployment)
-
-This repository includes `.github/workflows/deploy-pages.yml` and a full in-browser parser + MCP JSON-RPC engine so the viewer runs directly on **GitHub Pages** without a Node server:
-
-1. Push the repository to GitHub (`main` branch).
-2. Open **Settings → Pages → Build and deployment → Source** and select **GitHub Actions**.
-3. Once deployed, open the GitHub Pages URL to:
-   - Inspect the 10 bundled Mindray `.FRM`/`.CIN` sample files immediately.
-   - Drag and drop local `.CIN`, `.FRM`, or companion `.PNG`/`.JPG`/`.BMP` files anywhere on the window.
-   - Generate and play binary Kodak Cineon & 6-frame Ultrasound `.CIN` loops with crosshair pixel probing and PNG/JSON export.
-   - Test Study Timeline, Side-by-Side Diff, and all 6 MCP tools via the in-browser JSON-RPC console.
-
-## Testing
-
-```bash
-npm test
-npm run lint
-npm run build
+npm run dev        # Start Express + Vite dev server on port 3000
+npm run build      # Build static GitHub Pages bundle into dist/
+npm test           # Run full DP-50 parser, DSC engine, and MCP integration test suite
+npm run mcp:stdio  # Launch Mindray DP-50 MCP server over stdio
 ```
