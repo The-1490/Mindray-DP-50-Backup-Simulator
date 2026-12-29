@@ -16,6 +16,7 @@ import {
   buildSampleKodakCineonFile,
   encodeRgbaToPng,
 } from '../lib/binaryMedia.ts';
+import { BUNDLED_DRIVE_SAMPLES } from '../lib/bundledSamples.ts';
 
 export type StoredFileOrigin = 'drive-sample' | 'uploaded' | 'drive-import' | 'synthetic-demo';
 
@@ -83,25 +84,41 @@ export class WorkspaceFileStore {
 
   public loadDefaultSamples(): number {
     let loaded = 0;
-    if (!fs.existsSync(this.samplesDir)) return 0;
-    const entries = fs.readdirSync(this.samplesDir).sort();
-    for (const name of entries) {
-      const resolved = path.resolve(this.samplesDir, name);
-      if (!resolved.startsWith(this.samplesDir + path.sep)) continue;
-      const stat = fs.statSync(resolved);
-      if (!stat.isFile() || stat.size > MAX_FILE_BYTES) continue;
-      const ext = getExtension(name);
-      if (!CIN_FRM_EXTS.has(ext) && !COMPANION_MIME_MAP[ext]) continue;
-      const buf = fs.readFileSync(resolved);
-      this.files.set(name, {
-        filename: name,
-        bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
-        origin: 'drive-sample',
-        uploadedAt: stat.mtime.toISOString(),
-        isCompanionMedia: Boolean(COMPANION_MIME_MAP[ext]),
-        mimeType: COMPANION_MIME_MAP[ext] ?? 'application/octet-stream',
-      });
-      loaded++;
+    if (fs.existsSync(this.samplesDir)) {
+      const entries = fs.readdirSync(this.samplesDir).sort();
+      for (const name of entries) {
+        const resolved = path.resolve(this.samplesDir, name);
+        if (!resolved.startsWith(this.samplesDir + path.sep)) continue;
+        const stat = fs.statSync(resolved);
+        if (!stat.isFile() || stat.size > MAX_FILE_BYTES) continue;
+        const ext = getExtension(name);
+        if (!CIN_FRM_EXTS.has(ext) && !COMPANION_MIME_MAP[ext]) continue;
+        const buf = fs.readFileSync(resolved);
+        this.files.set(name, {
+          filename: name,
+          bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+          origin: 'drive-sample',
+          uploadedAt: stat.mtime.toISOString(),
+          isCompanionMedia: Boolean(COMPANION_MIME_MAP[ext]),
+          mimeType: COMPANION_MIME_MAP[ext] ?? 'application/octet-stream',
+        });
+        loaded++;
+      }
+    }
+    if (loaded === 0) {
+      const enc = new TextEncoder();
+      const now = new Date().toISOString();
+      for (const s of BUNDLED_DRIVE_SAMPLES) {
+        this.files.set(s.filename, {
+          filename: s.filename,
+          bytes: enc.encode(s.rawContent),
+          origin: 'drive-sample',
+          uploadedAt: now,
+          isCompanionMedia: false,
+          mimeType: 'application/octet-stream',
+        });
+        loaded++;
+      }
     }
     return loaded;
   }
