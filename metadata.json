@@ -1,0 +1,6 @@
+{
+  "name": "Project CIN/FRM Viewer",
+  "description": "Medical & technical CIN/FRM file viewer with a Model Context Protocol (MCP) server and Gemini analyst for inspecting Mindray ultrasound manifests, binary containers, and Cineon frames.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

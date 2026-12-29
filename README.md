@@ -1,11 +1,61 @@
-<div align="center">
+# Project CIN/FRM Viewer
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+A medical and technical `.CIN` / `.FRM` file viewer paired with a Model Context Protocol (MCP) server and Gemini analyst.
 
-  <h1>Built with AI Studio</h2>
+## Supported Formats
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- **Mindray Ultrasound Index Manifests (`.FRM` / `.CIN`)**: Decodes 26-byte system-relevant study pointers (`1` = Single Frame `FRM`, `2` = Multi-Frame Cine Loop `CIN`), extracts capture timestamps (`YYYYMMDDHHMMSS`), acquisition sequence numbers, clinical exam presets (`SMP`, `ABD`, `OB`, `CAR`, etc.), verifies extension/asset ID integrity, and detects missing sequence slots across a study. Supports linking companion `.PNG` / `.JPG` / `.BMP` images by filename stem.
+- **Kodak Cineon (`.CIN`)**: Parses big-endian and little-endian Cineon headers (`0x802A5FD7` / `0xD75F2A80`) and decodes 10-bit packed RGB or 8-bit rasters to canvas and PNG.
+- **Binary Embedded-Frame Containers (`.CIN` / `.FRM`)**: Scans binary containers for embedded JPEG, PNG, and BMP frames, enabling multi-frame cine playback and frame extraction.
+- **Proprietary Raw Binary Containers**: Provides entropy analysis, ASCII string extraction, hex/ASCII inspection, and manual raw raster calibration (`gray8`, `gray16le`, `rgb24`, `rgba32`).
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## MCP Server
 
-</div>
+Implements the official `@modelcontextprotocol/sdk` over both **Streamable HTTP** (`POST /mcp`) and **stdio** (`npm run mcp:stdio`).
+
+### Tools
+
+- `list_cin_frm_files` — List workspace `.CIN`/`.FRM` files with optional extension and exam preset filters.
+- `inspect_cin_frm_file` — Return parsed header fields, manifest data, embedded frames, CRC-32, entropy, and integrity checks.
+- `read_file_hex` — Return bounded hex and ASCII byte dumps at any byte offset.
+- `extract_frame_preview` — Extract a decoded frame as an MCP image block (PNG/JPEG/BMP) for visual inspection by Gemini.
+- `analyze_study_timeline` — Group captures by exam preset, compute inter-capture intervals, and detect missing sequence indices.
+- `compare_cin_frm_files` — Compare two files structurally and byte-for-byte.
+
+### Resources & Prompts
+
+- `cin-frm://workspace/manifest` and `cin-frm://file/{filename}`
+- `audit_ultrasound_study` and `diagnose_file_format`
+
+## Running Locally
+
+```bash
+npm install
+npm run dev
+```
+
+Set `GEMINI_API_KEY` in your environment (see `.env.example`) to enable the in-app Gemini Analyst.
+
+### Connect Gemini CLI / Cursor (stdio MCP)
+
+```json
+{
+  "mcpServers": {
+    "cin-frm-viewer": {
+      "command": "npx",
+      "args": ["tsx", "src/mcp/stdio.ts"],
+      "env": {
+        "CIN_FRM_DIR": "./samples"
+      }
+    }
+  }
+}
+```
+
+## Testing
+
+```bash
+npm test
+npm run lint
+npm run build
+```
